@@ -135,3 +135,16 @@ def test_a_differently_sealed_primary_fee_is_preserved_and_requires_a_new_review
     assert fees['primaryFeeBps']==200 and fees['primarySubtotalMinor']==306000
     assert fees['requiresOfferingReview'] and fees['requestedSgtFeeMinor'] is None
     assert fees['additionalSolsFeeBps']==0 and not fees['nativeSplitVerified']
+
+
+def test_buyer_change_uses_integer_units_and_immutable_ties():
+    from types import SimpleNamespace
+    from solslot_puzzles.generation_batch_settlement import allocate_buyer_change
+    one, two, three = [SimpleNamespace(order_id=b32(i), payment_amount=37) for i in (1, 2, 3)]
+    assert allocate_buyer_change([one, two, three], 100) == (3, 4, 4)
+    assert allocate_buyer_change([three, one, two], 100) == (4, 3, 4)
+    assert allocate_buyer_change([one], 37) == (0,)
+    assert allocate_buyer_change([SimpleNamespace(order_id=b32(1),payment_amount=66),
+                                 SimpleNamespace(order_id=b32(2),payment_amount=44)],100) == (6,4)
+    with pytest.raises(ValueError):
+        allocate_buyer_change([one], 38)

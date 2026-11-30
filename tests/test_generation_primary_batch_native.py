@@ -58,7 +58,7 @@ async def publish(c, kind, record):
     return records
 
 
-async def prepare(c, native, deeds=1, wanted_offset=0):
+async def prepare(c, native, deeds=1, wanted_offset=0, additional_payment=0):
     acs = Program.to(1)
     edition = edition_for(c); proposal = await approve(c, edition)
     spends, inventories = mint_spends(c, edition, proposal)
@@ -79,23 +79,27 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
     key = AugSchemeMPL.key_gen(b'B' * 32); wallet = puzzle_for_pk(key.get_g1())
     synthetic = calculate_synthetic_secret_key(key, DEFAULT_HIDDEN_PUZZLE_HASH)
     origin = (await c['client'].get_coin_records_by_puzzle_hash(acs.get_tree_hash(), include_spent_coins=False))[0].coin
-    amounts = (101000, 202000) if deeds==1 else (303000*deeds,)
-    parent_spends = {}; coins = []; lineages = []
+    amounts = (101000 + additional_payment, 202000 + 2 * additional_payment) if deeds==1 else (303000*deeds + additional_payment,)
+    keys = [key if i == 0 or not additional_payment else AugSchemeMPL.key_gen(bytes([66+i])*32) for i in range(len(amounts))]
+    wallets = [puzzle_for_pk(k.get_g1()) for k in keys]
+    signers = [calculate_synthetic_secret_key(k, DEFAULT_HIDDEN_PUZZLE_HASH) for k in keys]
+    funding_outputs = [[51, w.get_tree_hash(), a] for w, a in zip(wallets, amounts, strict=True)]
+    coins = []; lineages = []
     if native:
-        fund = make_spend(origin, acs, Program.to([[51, wallet.get_tree_hash(), a] for a in amounts]
+        fund = make_spend(origin, acs, Program.to(funding_outputs
             + [[51, acs.get_tree_hash(), int(origin.amount) - sum(amounts)]]))
         await push(c, [fund]); asset = None
-        coins = [Coin(origin.name(), wallet.get_tree_hash(), uint64(a)) for a in amounts]
+        coins = [Coin(origin.name(), w.get_tree_hash(), uint64(a)) for w,a in zip(wallets,amounts,strict=True)]
     else:
         tail = GENESIS_BY_ID_MOD.curry(origin.name()); asset = tail.get_tree_hash()
         eve = Coin(origin.name(), construct_cat_puzzle(CAT_MOD, asset, acs).get_tree_hash(), uint64(sum(amounts)))
         parent = make_spend(origin, acs, Program.to([[51, eve.puzzle_hash, int(eve.amount)],
             [51, acs.get_tree_hash(), int(origin.amount) - int(eve.amount)]]))
         issued = unsigned_spend_bundle_for_spendable_cats(CAT_MOD, [SpendableCAT(eve, asset, acs,
-            Program.to([[51, wallet.get_tree_hash(), a] for a in amounts] + [[51, [], -113, tail, []]]),
+            Program.to(funding_outputs + [[51, [], -113, tail, []]]),
             limitations_program_reveal=tail)])
         await push(c, [parent, *issued.coin_spends])
-        coins = [Coin(eve.name(), construct_cat_puzzle(CAT_MOD, asset, wallet).get_tree_hash(), uint64(a)) for a in amounts]
+        coins = [Coin(eve.name(), construct_cat_puzzle(CAT_MOD, asset, w).get_tree_hash(), uint64(a)) for w,a in zip(wallets,amounts,strict=True)]
         lineages = [LineageProof(eve.parent_coin_info, acs.get_tree_hash(), eve.amount)] * len(coins)
     routes = ()
     if asset:
@@ -117,7 +121,9 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
     sols = pool.permanent.permanent_rules.sols_tail_hash
     driver = chia_cat_driver(sols); orders = []
     for i, (coin, amount, wanted) in enumerate(zip(coins, amounts, (300300, 600600) if deeds==1 else (900900*deeds-wanted_offset,))):
-        requested = Offer.notarize_payments({sols: [CreateCoin(b32(160 + i), uint64(wanted))]}, [coin])
+        wallet = wallets[i]
+        dest = wallet.get_tree_hash() if additional_payment else b32(160+i)
+        requested = Offer.notarize_payments({sols: [CreateCoin(dest, uint64(wanted))]}, [coin])
         drivers = {sols: driver} | ({asset: chia_cat_driver(asset)} if asset else {})
         conditions = [[51, OFFER_MOD_HASH, amount],
             *[v.to_program() for v in Offer.calculate_announcements(requested, drivers)], [85, observed + 400]]
@@ -125,10 +131,10 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
             bundle = unsigned_spend_bundle_for_spendable_cats(CAT_MOD, [SpendableCAT(coin, asset, wallet,
                 solution_for_conditions(conditions), lineage_proof=lineages[i])])
         else: bundle = SpendBundle([make_spend(coin, wallet, solution_for_conditions(conditions))], G2Element())
-        signed = sign_bundle(bundle, [synthetic])
+        signed = sign_bundle(bundle, [signers[i]])
         offer = Offer(requested, WalletSpendBundle(signed.coin_spends, signed.aggregated_signature), drivers)
         orders.append(inspect_buyer_offer(offer, generation=pool.generation, sols_asset=sols, sols_driver=driver,
-            payment_asset=asset, destination_inner_hash=b32(160 + i), approved_payment_assets=frozenset([asset] if asset else [])))
+            payment_asset=asset, destination_inner_hash=dest, approved_payment_assets=frozenset([asset] if asset else [])))
     # Lineage is the actual governed DID launcher, not an invented NFT source.
     item = inventories[0]
     kwargs = dict(orders=orders, inventory_item=item,
@@ -151,7 +157,7 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
     backing = sum(r.deed_to_sols_quote.fresh_sols_mojos_minted for r in settlement.receipts)
     fund = make_spend(origin, acs, Program.to([[51, acs.get_tree_hash(), int(origin.amount) - backing]]))
     validator_keys = [AugSchemeMPL.key_gen(bytes([n]) * 32) for n in (71, 72, 73)]
-    final = sign_bundle(SpendBundle([*settlement.bundle.coin_spends, fund], G2Element()), [synthetic, *validator_keys,*price_keys])
+    final = sign_bundle(SpendBundle([*settlement.bundle.coin_spends, fund], G2Element()), [*signers, *validator_keys,*price_keys])
     return settlement, final, kwargs, coins, key, synthetic
 
 
@@ -305,3 +311,62 @@ async def test_one_whole_signed_order_spans_two_primary_deeds_and_preserves_its_
     assert settlement.next_pool.economics.economics.total_sols_mojos == 1_801_801
     assert settlement.next_pool.economics.economics.reserve_sols_mojos == 1
     assert (await c['client'].push_tx(bundle))[0] != MempoolInclusionStatus.SUCCESS
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('generation', ['batch'], indirect=True)
+@pytest.mark.parametrize('native', [True, False], ids=['TXCH', 'synthetic-CAT'])
+@pytest.mark.parametrize('deeds', [1, 2])
+async def test_overfunded_original_offers_deliver_change_with_the_deeds(generation, native, deeds):
+    c = generation
+    settlement, bundle, ctx, _, _, _ = await prepare(c, native, deeds=deeds, additional_payment=10000)
+    expected = (10000, 20000) if deeds == 1 else (10000,)
+    assert settlement.buyer_change == expected
+    assert sum(r.total_payment for r in settlement.routings) + sum(expected) == settlement.batch.payment_amount
+    assert all(v == 0 for v in settlement.aggregate_offer.arbitrage().values())
+    assert await c['client'].push_tx(bundle) == (MempoolInclusionStatus.SUCCESS, None)
+    await c['sim'].farm_block()
+    def asset_destination(asset, dest):
+        if asset is None:
+            return dest
+        from chia.wallet.util.curry_and_treehash import curry_and_treehash, calculate_hash_of_quoted_mod_hash
+        return curry_and_treehash(calculate_hash_of_quoted_mod_hash(CAT_MOD.get_tree_hash()),
+            Program.to(CAT_MOD.get_tree_hash()).get_tree_hash(), Program.to(asset).get_tree_hash(), dest)
+    change_parent = settlement.fee_coin.parent_coin_info
+    split = await c['client'].get_coin_record_by_name(change_parent)
+    assert split and split.spent
+    fee = await c['client'].get_coin_record_by_name(settlement.fee_coin.name())
+    assert fee and fee.spent
+    for backing in settlement.backing_coins:
+        record = await c['client'].get_coin_record_by_name(backing.name())
+        assert record and not record.spent and record.confirmed_block_index == split.spent_block_index
+    for index, (order, refund) in enumerate(zip(settlement.batch.orders, expected, strict=True)):
+        returned = Coin(change_parent, asset_destination(order.payment_asset, order.destination_inner_hash), uint64(refund))
+        record = await c['client'].get_coin_record_by_name(returned.name())
+        assert record and not record.spent and record.confirmed_block_index == split.spent_block_index
+        sols = ctx['pool'].permanent.permanent_rules.sols_tail_hash
+        coins = await c['client'].get_coin_records_by_puzzle_hash(asset_destination(sols, order.destination_inner_hash))
+        assert sum(r.coin.amount for r in coins if r.confirmed_block_index == record.confirmed_block_index) == order.sols_amount
+        # Each distinct buyer can spend their received change with their own ordinary wallet key.
+        wallet_key = AugSchemeMPL.key_gen(bytes([66+index])*32)
+        wallet = puzzle_for_pk(wallet_key.get_g1())
+        assert wallet.get_tree_hash() == order.destination_inner_hash
+        solution = solution_for_conditions([[51, b32(190+index), refund]])
+        if native:
+            outgoing = SpendBundle([make_spend(returned, wallet, solution)], G2Element())
+        else:
+            parent_spend = await c['client'].get_puzzle_and_solution(change_parent, split.spent_block_index)
+            inner = list(Program.from_bytes(bytes(parent_spend.puzzle_reveal)).uncurry()[1].as_iter())[2]
+            lineage = LineageProof(split.coin.parent_coin_info, inner.get_tree_hash(), split.coin.amount)
+            outgoing = unsigned_spend_bundle_for_spendable_cats(CAT_MOD,
+                [SpendableCAT(returned, order.payment_asset, wallet, solution, lineage_proof=lineage)])
+        signed = sign_bundle(outgoing, [calculate_synthetic_secret_key(wallet_key, DEFAULT_HIDDEN_PUZZLE_HASH)])
+        assert await c['client'].push_tx(signed) == (MempoolInclusionStatus.SUCCESS, None)
+        await c['sim'].farm_block()
+        assert (await c['client'].get_coin_record_by_name(returned.name())).spent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('generation', ['batch'], indirect=True)
+async def test_returning_change_cannot_reduce_original_signed_sols_minimum(generation):
+    with pytest.raises(ValueError, match='signed minimum exceeds'):
+        await prepare(generation, True, deeds=2, additional_payment=10000, wanted_offset=-1)

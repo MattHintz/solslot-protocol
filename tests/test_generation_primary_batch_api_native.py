@@ -30,12 +30,13 @@ class NativeProvider:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('generation',['batch'],indirect=True)
-async def test_independent_api_reconstruction_matches_native_two_deed_batch(generation,tmp_path,monkeypatch):
+@pytest.mark.parametrize('additional_payment', [0, 10000], ids=['exact-price', 'return-change'])
+async def test_independent_api_reconstruction_matches_native_two_deed_batch(generation,tmp_path,monkeypatch,additional_payment):
     c=generation;sgt=c['bindings']
     issuance=GenesisIssuancePlan(c['issue'].eve_coin.parent_coin_info,sgt.generation,sgt.ledger_launcher_id,
         sgt.governance_launcher_id,sgt.reserve_owner,tuple(v.get_tree_hash() for v in c['owners']),b32(88))
     anchor=GenerationChainAnchor(issuance,c['registry'],c['gov'],(c['parameters'],c['mint'],c['pool']))
-    settlement,_,kwargs,_,_,_=await prepare(c,True,deeds=2,wanted_offset=1)
+    settlement,_,kwargs,_,_,_=await prepare(c,True,deeds=2,wanted_offset=1,additional_payment=additional_payment)
     price=kwargs['signed_price'];h=lambda value:'0x'+value.hex()
     # build_primary_batches's source context uses immutable mint outputs.
     claim=PrimaryBatchClaim(generationId=h(sgt.generation),anchorHash=h(b32(77)),
@@ -50,6 +51,7 @@ async def test_independent_api_reconstruction_matches_native_two_deed_batch(gene
     resolved,evidence=await resolve_batch(claim,settings=settings,anchor=anchor,provider=NativeProvider(c),
         clock=lambda:int(c['sim'].timestamp),signature_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
     assert resolved.bundle==settlement.bundle
+    assert resolved.buyer_change == (additional_payment,)
     messages=delivery_messages(resolved,additional_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
     assert len(messages[0])==len(messages[1])==2 and messages[2]==[]
     assert resolved.backing_coins==settlement.backing_coins
