@@ -9,9 +9,10 @@ from hashlib import sha256
 
 from chia.types.blockchain_format.program import Program
 from chia.types.coin_spend import make_spend
-from chia.wallet.cat_wallet.cat_utils import CAT_MOD, SpendableCAT, unsigned_spend_bundle_for_spendable_cats
+from chia.wallet.cat_wallet.cat_utils import CAT_MOD, SpendableCAT, construct_cat_puzzle, unsigned_spend_bundle_for_spendable_cats
 from chia.wallet.conditions import CreateCoin
 from chia.wallet.lineage_proof import LineageProof
+from chia.wallet.puzzles.p2_conditions import puzzle_for_conditions
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_MOD, SINGLETON_MOD_HASH, SINGLETON_LAUNCHER_HASH, solution_for_singleton
 from chia.wallet.trading.offer import Offer, NotarizedPayment, OFFER_MOD_HASH
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
@@ -55,6 +56,51 @@ class PrimaryBatchSettlement:
     backing_coins: tuple = ()
     routings: tuple = ()
     primary_spends: tuple = ()
+    buyer_change: tuple = ()
+
+
+def allocate_buyer_change(orders, price):
+    """Return unneeded payment proportionally. Tie rounding uses immutable offer IDs."""
+    gross = sum(o.payment_amount for o in orders)
+    if gross < price:
+        raise ValueError('whole offers must fully fund the fee-inclusive inventory price')
+    if gross == price:
+        return tuple(0 for _ in orders)
+    ranked = sorted(range(len(orders)), key=lambda i: orders[i].order_id)
+    used = primary_route_sols_distribution(int(price), tuple(int(orders[i].payment_amount) for i in ranked))
+    result = [0] * len(orders)
+    for i, charge in zip(ranked, used, strict=True):
+        result[i] = orders[i].payment_amount - charge
+    return tuple(result)
+
+
+def change_payment(batch, refunds, routing, parent):
+    """The signed primary action requires the fee coin created by this exact parent.
+
+    Its quoted CREATE_COIN conditions return same-asset change to the original
+    signed destinations. The solution supplies no addresses or amounts.
+    """
+    fee_inner = routing.inner().get_tree_hash()
+    amounts = {}
+    for order, refund in zip(batch.orders, refunds, strict=True):
+        if refund:
+            amounts[order.destination_inner_hash] = amounts.get(order.destination_inner_hash, 0) + refund
+    if fee_inner in amounts:
+        raise ValueError('buyer change destination collides with the primary fee route')
+    conditions = [[51, fee_inner, routing.total_payment]]
+    conditions.extend([51, dest, amount, [dest]] for dest, amount in sorted(amounts.items()))
+    inner = puzzle_for_conditions(conditions)
+    amount = uint64(routing.total_payment + sum(amounts.values()))
+    asset = batch.payment_asset
+    full = inner if asset is None else construct_cat_puzzle(CAT_MOD, asset, inner)
+    coin = Coin(parent.name(), full.get_tree_hash(), amount)
+    if asset is None:
+        spend = make_spend(coin, inner, Program.to([]))
+    else:
+        lineage = LineageProof(parent.parent_coin_info, OFFER_MOD_HASH, parent.amount)
+        spend, = unsigned_spend_bundle_for_spendable_cats(CAT_MOD,
+            [SpendableCAT(coin, asset, inner, Program.to([]), lineage_proof=lineage)]).coin_spends
+    return inner.get_tree_hash(), amount, coin, spend
 
 
 def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool_tip,
@@ -98,14 +144,15 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
     price=oracle.price_usd_minor_per_asset
     if statutes.values[2:5]!=(100,70,30):
         raise ValueError('the one-percent primary route requires a new review after a fee-policy change')
-    if terms.technology_fee_bps!=100 or (_shared is None and batch.payment_amount !=
-            (terms.subtotal_minor*10**decimals+price-1)//price):
-        raise ValueError('whole signed offers must exactly fund the immutable, fee-inclusive primary quote')
+    if terms.technology_fee_bps != 100:
+        raise ValueError('primary fee differs from the sealed one-percent quote')
     if batch.payment_asset is not None and not any(
             r.source_chain_id==pool.generation and r.destination_chain_id==pool.generation
             and r.asset_id==asset and r.remote_asset_id==asset and r.decimals==decimals and r.active==1 for r in routes):
         raise ValueError('CAT payments require a governed active same-chain representation')
     local_payment = (terms.subtotal_minor * 10**decimals + price - 1) // price
+    refunds = allocate_buyer_change(batch.orders, local_payment) if _shared is None else _shared['refunds']
+    contributions = tuple(o.payment_amount - refund for o, refund in zip(batch.orders, refunds, strict=True))
     collection = next((v for v in collections if v.collection_id == terms.collection_id), None)
     if collection is None: raise ValueError('primary collection has no governed valuation')
     sd = inventory_item.smart_deed
@@ -134,7 +181,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         vault_launcher_id=source_coin.parent_coin_info, vault_coin_id=source_coin.name(),
         seller_sols_puzzle_hash=payout_root, quote_expires_at=expires_at)
     quote = receipt.deed_to_sols_quote
-    allocations = primary_route_sols_distribution(int(quote.seller_sols_mojos), tuple(int(o.payment_amount) for o in batch.orders))
+    allocations = primary_route_sols_distribution(int(quote.seller_sols_mojos), contributions)
     if _shared is None and tuple(o.sols_amount for o in batch.orders) != allocations:
         raise ValueError('signed Sols outputs differ from governed proportional valuation; obtain new offers')
     round_hash = oracle.round_hash
@@ -147,7 +194,14 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         terms.protocol_puzhash if config.pool_puzzle_version == 7 else terms.protocol_treasury_puzzle_hash,
         pool.company_revenue_puzzle_hash or config.permanent_rules.protocol_treasury_puzzle_hash, statutes.inner().get_tree_hash(), statutes.values)
     payment_parent = original.get_offered_coins()[batch.payment_asset][0]
-    fee_coin = Coin(payment_parent.name(), routing.full().get_tree_hash(), uint64(local_payment))
+    settlement_destination, settlement_amount = routing.inner().get_tree_hash(), local_payment
+    fee_parent, fee_parent_inner = payment_parent, OFFER_MOD_HASH
+    change_spends = ()
+    if any(refunds) and (_shared is None or _shared['first']):
+        settlement_destination, settlement_amount, fee_parent, spend = change_payment(batch, refunds, routing, payment_parent)
+        fee_parent_inner = settlement_destination
+        change_spends = (spend,)
+    fee_coin = Coin(fee_parent.name(), routing.full().get_tree_hash(), uint64(local_payment))
     source_args = [source_coin.name(), source_coin.parent_coin_info, source_full.get_tree_hash(),
         pool_tip.coin.name(), pool.inner().get_tree_hash(), sd, asset, local_payment,
         decimals, round_hash, price, oracle.source_evidence_root, expires_at, batch.commitment,
@@ -192,7 +246,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
     else:
         fee_spends = tuple(unsigned_spend_bundle_for_spendable_cats(CAT_MOD, [SpendableCAT(fee_coin, asset,
             routing.inner(), routing.solution(fee_coin.name()), lineage_proof=LineageProof(
-                payment_parent.parent_coin_info, OFFER_MOD_HASH, payment_parent.amount))]).coin_spends)
+                fee_parent.parent_coin_info, fee_parent_inner, fee_parent.amount))]).coin_spends)
     reserve = reserve_inner(generation=pool.generation, registry_id=pool.registry_id,
         pool_id=pool.launcher_id, component_id=pool.component_id,
         pool_kernel_version=2 if config.pool_puzzle_version == 7 else 1)
@@ -207,12 +261,12 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         limitations_program_reveal=tail if quote.fresh_sols_mojos_minted else Program.to(0),
         extra_delta=quote.fresh_sols_mojos_minted)]).coin_spends)
     spends = (source_spend, deed_spend, pool_spend, statutes_spend, registry_spend,
-        *(() if _shared is not None else (payout_spend,)), *fee_spends, *reserve_spends)
+        *(() if _shared is not None else (payout_spend,)), *change_spends, *fee_spends, *reserve_spends)
     drivers = {sols: chia_cat_driver(sols)}
     if batch.payment_asset is not None:
         drivers[batch.payment_asset] = original.driver_dict[batch.payment_asset]
-    protocol = Offer({batch.payment_asset: [NotarizedPayment(routing.inner().get_tree_hash(),
-        uint64(local_payment), nonce=source_coin.name())]},
+    protocol = Offer({batch.payment_asset: [NotarizedPayment(settlement_destination,
+        uint64(settlement_amount), nonce=source_coin.name())]},
         WalletSpendBundle(list(spends), AugSchemeMPL.aggregate([validator_signature or G2Element(),signed_price.aggregate()])), drivers)
     aggregate = Offer.aggregate([original, protocol])
     if _shared is None and any(aggregate.arbitrage().values()):
@@ -225,7 +279,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         source_spend, pool_spend, statutes_spend, registry_spend, custody, fee_coin, payout_spend,
         (pool_tip.advanced(pool_spend,pool.with_economics(receipt.next_state).inner()),
          statutes_tip.advanced(statutes_spend,statutes_tip.inner),registry_tip.advanced(registry_spend,registry_tip.inner)),
-        (receipt,), (custody,), (routing,), (source_spend,))
+        (receipt,), (custody,), (routing,), (source_spend,), refunds)
 
 
 def build_primary_batches(*, inventory_items, inventory_lineages, validator_signatures=None, **context):
@@ -250,12 +304,21 @@ def build_primary_batches(*, inventory_items, inventory_lineages, validator_sign
     if validator_signatures is not None and len(validator_signatures) != len(inventory_items):
         raise ValueError('each primary source requires its own exact validator authorization')
 
+    price_round = context['signed_price'].round
+    rate = price_round.price_usd_minor_per_asset
+    decimals = context['decimals']
+    if rate <= 0 or not 0 <= decimals <= 18:
+        raise ValueError('invalid signed primary price or asset precision')
+    target = sum((item.terms.subtotal_minor * 10**decimals + rate - 1) // rate for item in inventory_items)
+    refunds = allocate_buyer_change(batch.orders, target)
+    contributions = tuple(o.payment_amount - r for o, r in zip(batch.orders, refunds, strict=True))
+
     def legs_for(group_list, plan):
         selected = []; ctx = dict(context)
         for index, (item, lineage) in enumerate(zip(inventory_items, inventory_lineages, strict=True)):
             leg = build_primary_batch(inventory_item=item, inventory_lineage=lineage,
                 validator_signature=validator_signatures[index] if validator_signatures else None,
-                _shared={'groups': group_list, 'plan': plan}, **ctx)
+                _shared={'groups': group_list, 'plan': plan, 'first': index == 0, 'refunds': refunds}, **ctx)
             selected.append(leg)
             reserve_spend = next(s for s in leg.protocol_offer._bundle.coin_spends
                 if s.coin.name() == ctx['reserve_coin'].name())
@@ -275,10 +338,10 @@ def build_primary_batches(*, inventory_items, inventory_lineages, validator_sign
     # Projection does not contact a node, reserve inputs or request signatures.
     # State/coin destinations are independent of the later payout witness.
     preview = legs_for(groups, None)
-    if sum(v.routing.total_payment for v in preview) != batch.payment_amount:
+    if sum(v.routing.total_payment for v in preview) != sum(contributions):
         raise ValueError('whole offers must exactly fund the selected whole primary inventory')
     gross = sum(int(v.receipt.deed_to_sols_quote.seller_sols_mojos) for v in preview)
-    allocations = primary_route_sols_distribution(gross, tuple(int(o.payment_amount) for o in batch.orders))
+    allocations = primary_route_sols_distribution(gross, contributions)
     if any(o.sols_amount > amount for o, amount in zip(batch.orders, allocations, strict=True)):
         raise ValueError('a signed minimum exceeds current governed proportional Sols valuation')
     # Original payments stay byte-for-byte intact. A favourable rounding/value
