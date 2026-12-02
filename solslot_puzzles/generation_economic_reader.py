@@ -55,7 +55,9 @@ def decode_initial_economic_inner(inner:Program, *, generation:bytes32, registry
         bindings,issued,count=exact_list(state,3)
         mine,gov,pool,treasury,protocol,keys,provider,modules,primary=exact_list(bindings,9)
         _,pool_pair=pool.as_pair();pool_launcher=bytes32(pool_pair.first().as_atom())
-        result=GenerationMint(**common,pool_id=pool_launcher,treasury_puzzle_hash=bytes32(treasury.as_atom()),
+        _, inventory, _, _, _, _, _, _ = exact_list(modules,8)
+        version = 5 if inventory.as_atom() == load_puzzle('generation_primary_inventory_v3.clsp').get_tree_hash() else 4
+        result=GenerationMint(**common,inventory_version=version,pool_id=pool_launcher,treasury_puzzle_hash=bytes32(treasury.as_atom()),
             protocol_puzzle_hash=bytes32(protocol.as_atom()),
             validator_pubkeys=tuple(v.as_atom() for v in exact_list(keys,3)),provider_id=bytes32(provider.as_atom()),primary_batch_bindings=primary)
         # Reproduction below verifies all module pins, singleton structures,
