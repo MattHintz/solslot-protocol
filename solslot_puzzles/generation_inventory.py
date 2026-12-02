@@ -42,4 +42,6 @@ GENERATION_PUZZLE_FILENAMES = (
     'generation_sgt_vault_owner_v1.clsp',
     'generation_vote_clock_v1.clsp',
     'vault_singleton_inner_generation_v1.clsp',
+    'generation_primary_inventory_v3.clsp',
+    'generation_primary_reserved_v1.clsp',
 )
