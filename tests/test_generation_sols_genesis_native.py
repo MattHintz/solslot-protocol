@@ -17,7 +17,6 @@ from tests.test_generation_transactions_native import tip
 
 
 async def prepare_signed_sols_seed(c):
-    from chia.consensus.default_constants import DEFAULT_CONSTANTS
     from chia.wallet.puzzles.p2_delegated_puzzle_or_hidden_puzzle import calculate_synthetic_secret_key,DEFAULT_HIDDEN_PUZZLE_HASH
     from chia.consensus.condition_tools import conditions_dict_for_solution,pkm_pairs_for_conditions_dict
     pool=c['pool'];pc=c['pool_coin'];acs=Program.to(1)
@@ -33,7 +32,7 @@ async def prepare_signed_sols_seed(c):
     synthetic=calculate_synthetic_secret_key(key,DEFAULT_HIDDEN_PUZZLE_HASH)
     conditions=conditions_dict_for_solution(funding.puzzle_reveal,funding.solution,11_000_000_000)
     signatures=[]
-    for public,message in pkm_pairs_for_conditions_dict(conditions,parent,DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA):
+    for public,message in pkm_pairs_for_conditions_dict(conditions,parent,c['sim'].defaults.AGG_SIG_ME_ADDITIONAL_DATA):
         assert bytes(public)==bytes(synthetic.get_g1())
         signatures.append(AugSchemeMPL.sign(synthetic,message))
     signed=operation.with_aggregated_signature(AugSchemeMPL.aggregate(signatures))

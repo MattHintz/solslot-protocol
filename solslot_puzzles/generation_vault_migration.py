@@ -11,7 +11,9 @@ def _transfer_context(*,generation,sender,recipient,deed,timestamp):
     if not isinstance(deed,HeldSmartDeedTip):
         raise ValueError('transfer requires the actual SmartDeed mint launcher and current lineage')
     for tip in (sender,recipient,deed):tip.validate()
-    module=load_puzzle('vault_singleton_inner_generation_v1.clsp')
+    module=sender.inner.uncurry()[0]
+    if module not in (load_puzzle('vault_singleton_inner_generation_v1.clsp'),load_puzzle('vault_holder_resale_v1.clsp')):
+        raise ValueError('transfer requires a reviewed sender vault program')
     values=[]
     for tip in (sender,recipient):
         mod,args=tip.inner.uncurry();parts=list(args.as_iter())
@@ -20,7 +22,7 @@ def _transfer_context(*,generation,sender,recipient,deed,timestamp):
     source,destination=values
     if source[5:]!=destination[5:]:
         raise ValueError('recipient must preserve the trusted bridge and generation pool')
-    if destination[4].as_atom() in (bytes(DEFAULT_IDENTITY_ATTEST_ROOT),bytes(32)):
+    if any(x[4].as_atom() in (bytes(DEFAULT_IDENTITY_ATTEST_ROOT),bytes(32)) for x in (source,destination)):
         raise ValueError('recipient must hold a stamped identity')
     if source[5].as_atom()==bytes(32) or sender.launcher_id==recipient.launcher_id:
         raise ValueError('transfer requires distinct vaults and a trusted bridge')
@@ -41,7 +43,8 @@ def review_verified_deed_transfer(*,generation,sender,recipient,deed,timestamp):
         'recipient':eip712_typed_data_for_vault_spend(b't',operation,recipient.coin.name())}
 
 
-def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_signature=b'',recipient_signature=b''):
+def verified_deed_transfer_spends(*,generation,sender,recipient,deed,timestamp,sender_signature=b'',recipient_signature=b''):
+    """Build the exact review before the inline EVM signatures exist."""
     module,source,destination,held,target,operation=_transfer_context(
         generation=generation,sender=sender,recipient=recipient,deed=deed,timestamp=timestamp)
     sender_spend=sender.spend(Program.to([sender.coin.name(),sender.inner.get_tree_hash(),sender.coin.amount,b'm',
@@ -51,6 +54,11 @@ def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_s
         [sender.coin.puzzle_hash,sender.coin.name(),deed.launcher_id,deed.coin.name(),timestamp,recipient_signature]]))
     deed_spend=deed.spend(Program.to([sender.inner.get_tree_hash(),sender.coin.name(),deed.launcher_id,
         held.get_tree_hash(),deed.coin.amount,target.get_tree_hash(),deed.coin.name()]))
+    return (sender_spend,recipient_spend,deed_spend),target,operation
+
+def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_signature=b'',recipient_signature=b''):
+    (sender_spend,recipient_spend,deed_spend),target,operation=verified_deed_transfer_spends(generation=generation,
+        sender=sender,recipient=recipient,deed=deed,timestamp=timestamp,sender_signature=sender_signature,recipient_signature=recipient_signature)
     result=NativeOperation(generation,'TRANSFER_VERIFIED_DEED',(sender_spend,recipient_spend,deed_spend),
         (sender.advanced(sender_spend,sender.inner),recipient.advanced(recipient_spend,recipient.inner),deed.advanced(deed_spend,target)))
     return result,{'sender':eip712_typed_data_for_vault_spend(b'm',operation,sender.coin.name()),

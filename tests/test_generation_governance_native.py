@@ -40,7 +40,7 @@ async def generation(request):
     async with SpendSim.managed(None, defaults=DEFAULT_CONSTANTS) as sim:
         client = SimClient(sim)
         acs = Program.to(1)
-        for _ in range(18 if getattr(request,'param',False) in ('mint','batch','batch-revenue') else 6 if getattr(request,'param',False)=='rewards' else 4): await sim.farm_block(acs.get_tree_hash())
+        for _ in range(18 if getattr(request,'param',False) in ('mint','batch','batch-revenue','batch-cash','batch-stable-resale') else 6 if getattr(request,'param',False)=='rewards' else 4): await sim.farm_block(acs.get_tree_hash())
         origins = [r.coin for r in await client.get_coin_records_by_puzzle_hash(
             acs.get_tree_hash(), include_spent_coins=False)]
         ids = [Coin(c.name(), SINGLETON_LAUNCHER_HASH, uint64(1)).name() for c in origins]
@@ -69,8 +69,8 @@ async def generation(request):
         old = load_puzzle("generation_extension_v1.clsp").get_tree_hash()
         mint = GenerationMint(bindings.generation,ids[3],ids[2],ids[5],b32(12),b32(9),b32(81),b32(82),
             tuple(bytes(AugSchemeMPL.key_gen(bytes([n])*32).get_g1()) for n in (71,72,73)),b32(83)) if getattr(request,'param',False)=='mint' else None
-        governance = Governance(bindings, ids[3], ids[4], mint.launcher_id if mint else b32(9), b32(10), old)
-        component = Component(b32(10), ids[2], load_puzzle("generation_governance_v1.clsp").get_tree_hash(), old, 1, 1)
+        governance = Governance(bindings, ids[3], ids[4], mint.launcher_id if mint else b32(9), b32(10), old,reserve_status=getattr(request,"param",False)=="batch-stable-resale")
+        component = Component(b32(10), ids[2], load_puzzle(governance.kernel_name).get_tree_hash(), old, 1, 1)
         parameters = GenerationParameters(bindings.generation,ids[3],ids[2],ids[5],b32(11)) if getattr(request,'param',False)=='parameters' else None
         if getattr(request,'param',False) in ('statutes','rewards'):
             from solslot_puzzles.generation_statutes import GenerationStatutes
@@ -93,7 +93,7 @@ async def generation(request):
                 custody=reserve_inner(generation=bindings.generation,registry_id=ids[3],
                     pool_id=ids[5],component_id=pool.component_id)
                 pool=replace(pool,permanent=replace(permanent,reserve_puzzle_hash=custody.get_tree_hash()))
-        if getattr(request,'param',False) in ('batch','batch-revenue'):
+        if getattr(request,'param',False) in ('batch','batch-revenue','batch-cash','batch-stable-resale'):
             from solslot_puzzles.generation_statutes import GenerationStatutes
             from solslot_puzzles.generation_primary_inventory import batch_bindings
             from solslot_puzzles.generation_sols_reserve import reserve_inner
@@ -108,27 +108,42 @@ async def generation(request):
                 primary_batch_bindings=batch_bindings(generation=bindings.generation,pool_id=ids[7],
                     sgt=bindings,statutes_id=ids[5],treasury=parameters.permanent_rules.protocol_treasury_puzzle_hash,
                     oracle_pubkeys=tuple(bytes(AugSchemeMPL.key_gen(bytes([n])*32).get_g1()) for n in (81,82,83))))
-            restricted = request.param == 'batch-revenue'
+            cash_mode = request.param in ('batch-cash','batch-stable-resale')
+            restricted = request.param in ('batch-revenue','batch-cash','batch-stable-resale')
             revenue = None
             if restricted:
                 from solslot_puzzles.generation_revenue import CompanyRevenue, BackingCustody
+                if cash_mode:
+                    from solslot_puzzles.generation_available_cash import backing
+                    from chia.wallet.puzzles.tails import GENESIS_BY_ID_MOD
+                    from solslot_puzzles.generation_rewards import RewardCustody
+                    from solslot_puzzles.zkpassport_bridge_driver import make_bridge_policy_hash
+                    val_pub=tuple(bytes(AugSchemeMPL.key_gen(bytes([q])*32).get_g1()) for q in (111,112,113))
+                    if request.param=='batch-stable-resale':
+                        parameters=replace(parameters,permanent_rules=replace(parameters.permanent_rules,zkpassport_policy_hash=make_bridge_policy_hash(val_pub,2)))
+                    asset = GENESIS_BY_ID_MOD.curry(origins[-1].name()).get_tree_hash()
                 revenue = CompanyRevenue(bindings.generation, ids[4]).inner().get_tree_hash()
                 parameters = replace(parameters, permanent_rules=replace(parameters.permanent_rules,
-                    protocol_treasury_puzzle_hash=BackingCustody(bindings.generation).inner().get_tree_hash()))
+                    protocol_treasury_puzzle_hash=(backing(bindings.generation,ids[7],asset) if cash_mode else BackingCustody(bindings.generation).inner()).get_tree_hash()))
                 mint = replace(mint, treasury_puzzle_hash=revenue, primary_batch_bindings=batch_bindings(
                     generation=bindings.generation, pool_id=ids[7], sgt=bindings, statutes_id=ids[5],
-                    treasury=revenue, pool_kernel_version=2,
+                    treasury=revenue, pool_kernel_version=9 if request.param=='batch-stable-resale' else 4 if cash_mode else 2,
                     oracle_pubkeys=tuple(bytes(AugSchemeMPL.key_gen(bytes([n])*32).get_g1()) for n in (81,82,83))))
             custody=reserve_inner(generation=bindings.generation,registry_id=ids[3],pool_id=ids[7],component_id=b32(13),
-                pool_kernel_version=2 if restricted else 1)
+                pool_kernel_version=9 if request.param=='batch-stable-resale' else 4 if cash_mode else 2 if restricted else 1)
             launcher=load_puzzle('singleton_launcher_with_did.clsp').curry(singleton_struct(mint.launcher_id))
             permanent=replace(CONFIG,pool_launcher_id=ids[7],governance_singleton_struct=singleton_struct(ids[2]),
                 statutes_inner_mod_hash=load_puzzle('generation_statutes_v1.clsp').get_tree_hash(),
                 statutes_singleton_struct=singleton_struct(ids[5]),permanent_rules=parameters.permanent_rules,
                 reserve_puzzle_hash=custody.get_tree_hash(),deed_launcher_puzzle_hash=launcher.get_tree_hash(),
                 vault_v2_mod_hash=load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash())
+            if cash_mode:
+                permanent=replace(permanent,sgt_rewards_puzzle_hash=RewardCustody(bindings,ids[5],pool_token_tail_hash(ids[7])).inner().get_tree_hash())
             pool=GenerationPool(bindings.generation,ids[3],b32(13),permanent,EMPTY_POOL,
-                company_revenue_puzzle_hash=revenue)
+                company_revenue_puzzle_hash=revenue,
+                cash_asset=asset if cash_mode else None,
+                cash_rewards=RewardCustody(bindings,ids[5],asset).inner().get_tree_hash() if cash_mode else None,
+                module_hash=load_puzzle('generation_reserve_sale_policy_v1.clsp' if request.param=='batch-stable-resale' else 'generation_available_cash_policy_v1.clsp').get_tree_hash() if cash_mode else None)
             governance=replace(governance,mint_id=mint.launcher_id)
         registry = Registry(bindings.generation, ids[3], ids[2], ids[4],
                             (component,parameters.component(),mint.component(),pool.component()) if parameters and mint and pool else (component,parameters.component()) if parameters else (component,mint.component()) if mint
@@ -154,14 +169,14 @@ async def generation(request):
         objects[0].advance(initialization, li)
         eve_inner = list(Program.from_bytes(bytes(issue.eve_spend.puzzle_reveal)).uncurry()[1].as_iter())[2]
         lineage = LineageProof(issue.eve_coin.parent_coin_info, eve_inner.get_tree_hash(), issue.eve_coin.amount)
-        yield dict(sim=sim, client=client, bindings=bindings, issue=issue, owners=owners,
+        yield dict(issuance_plan=plan,cash_origin=origins[-1],sim=sim, client=client, bindings=bindings, issue=issue, owners=owners,
                    gov=governance, registry=registry, ledger_coin=objects[0], gov_coin=objects[1],
                    registry_coin=objects[2], admin_coin=objects[3], tree=issue.holdings,
                    snapshot=issue.holdings, sequence=0, lineage=lineage, locked={},
                    vaults=vaults,custody_keys=custody_keys,custody_types=custody_types,pending_custody=[],
                    parameters=parameters,parameters_coin=objects[4] if parameters else None,
-                   pool=pool,pool_coin=objects[6] if getattr(request,'param',False) in ('batch','batch-revenue') else objects[4] if pool else None,
-                   mint=mint,mint_coin=objects[5] if getattr(request,'param',False) in ('batch','batch-revenue') else objects[4] if mint else None,mint_funding=origins[8:33] if getattr(request,'param',False) in ('batch','batch-revenue') else origins[6:31] if mint else [])
+                   pool=pool,pool_coin=objects[6] if getattr(request,'param',False) in ('batch','batch-revenue','batch-cash','batch-stable-resale') else objects[4] if pool else None,
+                   mint=mint,mint_coin=objects[5] if getattr(request,'param',False) in ('batch','batch-revenue','batch-cash','batch-stable-resale') else objects[4] if mint else None,mint_funding=origins[8:33] if getattr(request,'param',False) in ('batch','batch-revenue','batch-cash','batch-stable-resale') else origins[6:31] if mint else [])
 
 
 def upgrade_plan(c):

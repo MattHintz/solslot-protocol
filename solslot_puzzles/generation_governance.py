@@ -88,6 +88,14 @@ class Governance:
     closed: ProposalSet | None = None
     approved: ProposalSet | None = None
     upgrade_reserved: bool = False
+    reserve_status: bool = False
+
+    def funded_key(self,collection):
+        return Program.to([b'SOLSLOT_FUNDED_COLLECTION_V1',self.sgt.generation,collection]).get_tree_hash()
+
+    @property
+    def kernel_name(self):
+        return 'generation_governance_reserve_status_v1.clsp' if self.reserve_status else 'generation_governance_v1.clsp'
 
     def __post_init__(self):
         if self.closed is None: object.__setattr__(self, "closed", ProposalSet())
@@ -104,7 +112,7 @@ class Governance:
                            self.closed.root, self.approved.root, int(self.upgrade_reserved)])
 
     def inner(self) -> Program:
-        mod = load_puzzle("generation_governance_v1.clsp")
+        mod = load_puzzle(self.kernel_name)
         return mod.curry(mod.get_tree_hash(), self.sgt.generation, singleton_struct(self.registry_id),
                          self.component_id, self.module_hash, self.version, self.compatibility, self.state())
 
@@ -157,7 +165,11 @@ class Governance:
                            not (self.active.bill.first().as_atom() == b"UPGRADE" and not passed))
 
     def executed(self, proposal: bytes32, bill: Program) -> Governance:
-        return replace(self, approved=self.approved.remove(self.action_key(proposal, bill)),
+        closed=self.closed
+        if self.reserve_status and bill.first().as_atom()==b'FUND_REDEMPTION':
+            marker=self.funded_key(bytes32(list(bill.as_iter())[2].as_atom()))
+            if marker not in closed.keys:closed=closed.add(marker)
+        return replace(self, closed=closed, approved=self.approved.remove(self.action_key(proposal, bill)),
                        upgrade_reserved=False if bill.first().as_atom() == b"UPGRADE" else self.upgrade_reserved)
 
 

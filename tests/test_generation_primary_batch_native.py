@@ -117,7 +117,8 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
     sols = pool.permanent.permanent_rules.sols_tail_hash
     driver = chia_cat_driver(sols); orders = []
     for i, (coin, amount, wanted) in enumerate(zip(coins, amounts, (300300, 600600) if deeds==1 else (900900*deeds-wanted_offset,))):
-        requested = Offer.notarize_payments({sols: [CreateCoin(b32(160 + i), uint64(wanted))]}, [coin])
+        destination = c.get('sols_buyer_destination',b32(160+i))
+        requested = Offer.notarize_payments({sols: [CreateCoin(destination, uint64(wanted))]}, [coin])
         drivers = {sols: driver} | ({asset: chia_cat_driver(asset)} if asset else {})
         conditions = [[51, OFFER_MOD_HASH, amount],
             *[v.to_program() for v in Offer.calculate_announcements(requested, drivers)], [85, observed + 400]]
@@ -128,7 +129,7 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
         signed = sign_bundle(bundle, [synthetic])
         offer = Offer(requested, WalletSpendBundle(signed.coin_spends, signed.aggregated_signature), drivers)
         orders.append(inspect_buyer_offer(offer, generation=pool.generation, sols_asset=sols, sols_driver=driver,
-            payment_asset=asset, destination_inner_hash=b32(160 + i), approved_payment_assets=frozenset([asset] if asset else [])))
+            payment_asset=asset, destination_inner_hash=destination, approved_payment_assets=frozenset([asset] if asset else [])))
     # Lineage is the actual governed DID launcher, not an invented NFT source.
     item = inventories[0]
     kwargs = dict(orders=orders, inventory_item=item,
@@ -138,6 +139,7 @@ async def prepare(c, native, deeds=1, wanted_offset=0):
         collections=collections, oracles=oracles, routes=routes, inventory=(), reserve_coin=seed.reserve,
         signed_price=signed_price, reserve_lineage=LineageProof(seed.eve.parent_coin_info,
             seed.inner.get_tree_hash(),seed.eve.amount), decimals=12 if native else 2, expires_at=observed + 300)
+    if pool.config().pool_puzzle_version==9:kwargs.update(governance=c["gov"],governance_tip=tip(c["gov_coin"]))
     if deeds==1:
         settlement = build_primary_batch(**kwargs)
     else:

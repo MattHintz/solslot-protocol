@@ -17,30 +17,30 @@ PAYMENT_MODULES = ('generation_primary_payment_v1.clsp',
 def batch_bindings(*, generation, pool_id, sgt, statutes_id, treasury, oracle_pubkeys=(), pool_kernel_version=1):
     if sgt.generation != generation:
         raise ValueError('primary bindings require the same issued SGT generation')
-    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2):
+    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2, 4, 9):
         raise ValueError('primary route requires an exact supported pool kernel')
     return Program.to([generation, singleton_struct(pool_id),
-        load_puzzle(f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(), sgt.program(),
+        load_puzzle('generation_pool_reserve_sale_v5.clsp' if pool_kernel_version==9 else 'generation_pool_available_cash_v4.clsp' if pool_kernel_version==4 else f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(), sgt.program(),
         singleton_struct(statutes_id), treasury,
         [load_puzzle(n).get_tree_hash() for n in PAYMENT_MODULES], list(oracle_pubkeys)])
 
 
 def inventory_inner(terms, bindings):
-    module = inventory_module(bindings)
+    module = inventory_module(bindings, terms.inventory_version)
     return module.curry(module.get_tree_hash(),
-        load_puzzle('mint_offer_delegate_v6.clsp').get_tree_hash(),
+        reservation_module(terms.inventory_version).get_tree_hash(),
         *_mint_immutable_args(terms), bindings)
 
 
-def _inventory_inner_builder(bindings):
+def _inventory_inner_builder(bindings, inventory_version=4):
     """Derive fixed curry inputs once for a single validated mint invocation.
 
     The public helper above remains an independent reconstruction path. The
     closure is never retained between requests or shared across bindings.
     """
-    module = inventory_module(bindings)
+    module = inventory_module(bindings, inventory_version)
     module_hash = module.get_tree_hash()
-    delegate_hash = load_puzzle('mint_offer_delegate_v6.clsp').get_tree_hash()
+    delegate_hash = reservation_module(inventory_version).get_tree_hash()
 
     def build(terms):
         return module.curry(module_hash, delegate_hash,
@@ -49,9 +49,24 @@ def _inventory_inner_builder(bindings):
     return build
 
 
-def inventory_module(bindings):
+def reservation_module(inventory_version):
+    if inventory_version == 5:
+        return load_puzzle('generation_primary_reserved_v1.clsp')
+    if inventory_version != 4:
+        raise ValueError('unsupported generation primary inventory version')
+    return load_puzzle('mint_offer_delegate_v6.clsp')
+
+
+def inventory_module(bindings, inventory_version=4):
     values = list(bindings.as_iter())
     if values and len(values) != 8:
         raise ValueError('primary bindings require the exact eight-field contract')
-    restricted = bool(values) and values[2].as_atom() == load_puzzle('generation_pool_v2.clsp').get_tree_hash()
+    restricted = bool(values) and values[2].as_atom() in tuple(load_puzzle(n).get_tree_hash() for n in ('generation_pool_v2.clsp','generation_pool_available_cash_v4.clsp','generation_pool_reserve_sale_v5.clsp'))
+    if inventory_version == 5:
+        # Only the explicitly rehearsed Sepolia pool has this private profile.
+        if not values or values[2].as_atom() != load_puzzle('generation_pool_v2.clsp').get_tree_hash():
+            raise ValueError('Sepolia generation inventory requires the approved pool bindings')
+        return load_puzzle('generation_primary_inventory_v3.clsp')
+    if inventory_version != 4:
+        raise ValueError('unsupported generation primary inventory version')
     return load_puzzle('generation_primary_inventory_v2.clsp' if restricted else 'generation_primary_inventory_v1.clsp')
