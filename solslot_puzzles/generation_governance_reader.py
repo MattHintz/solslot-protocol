@@ -83,7 +83,8 @@ def reconstruct_governance_successor(spend: CoinSpend, expected: Governance) -> 
         exact_list(args, 2)
         after = expected.finalized()
     elif tag == b'EXECUTE':
-        proposal, bill, _, _, _ = exact_list(args, 5)
+        values=list(args.as_iter());bill=values[1]
+        proposal,*_=exact_list(args,6 if expected.reserve_status and bill.first().as_atom()==b'FUND_REDEMPTION' else 5)
         after = expected.executed(bytes32(proposal.as_atom()), bill)
     elif tag == b'UPGRADE':
         _, _, logic, version, compatibility = exact_list(args, 5)
@@ -91,6 +92,8 @@ def reconstruct_governance_successor(spend: CoinSpend, expected: Governance) -> 
                         compatibility=uint(compatibility))
     elif tag in (b'READ', b'ACTIVATION_CLEARANCE'):
         exact_list(args, 2)
+    elif tag == b'UNFUNDED_FOR_RESERVE_SALE' and expected.reserve_status:
+        exact_list(args,4)
     elif tag == b'UNLOCK':
         rows = list(args.as_iter())
         if not 0 < len(rows) <= 256 or Program.to(rows) != args:

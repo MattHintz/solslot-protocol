@@ -10,6 +10,7 @@ from hashlib import sha256
 from chia.types.blockchain_format.program import Program
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.wallet.outer_puzzles import create_asset_id
+from solslot_puzzles.native_offer_file import aggregate_offers
 from chia.wallet.trading.offer import Offer
 from chia_rs.sized_bytes import bytes32
 
@@ -112,7 +113,7 @@ must produce the approved payment CAT or supply a separately validated route.
     first=orders[0]
     if any(o.generation!=first.generation or o.payment_asset!=first.payment_asset for o in orders):
         raise ValueError('buyer batch cannot mix deployment generations or payment assets')
-    aggregate=Offer.aggregate([o.offer() for o in orders])
+    aggregate=aggregate_offers([o.offer() for o in orders])
     for order in orders:
         native=order.offer()
         if (native.get_offered_amounts()!={order.payment_asset:order.payment_amount}

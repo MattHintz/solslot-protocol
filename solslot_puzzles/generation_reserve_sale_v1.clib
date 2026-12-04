@@ -1,0 +1,58 @@
+; Experimental stable-denominated acquisition, separately compiled. Only a real
+; priced ACTIVE collection can be sold. The native receipt and a signed original
+; maker offer both constrain the exact DID-curried singleton to the eligible vault.
+(
+  (defun sale-pay (stat principal company rewards)
+    (rc-add-payment (protocol-treasury stat) principal (list (protocol-treasury stat))
+      (rc-add-payment (company-revenue stat) company (list (company-revenue stat))
+        (rc-add-payment (nth 11 stat) rewards (list (nth 11 stat)) ()))))
+  (defun sale-authorize (self mine stat market root boot nav assets liabilities count total reserve seq id
+               inv row econ rec evidence vault dest deadline nonce principal company rewards op)
+    (assert (is-uint64 principal) (> principal 0)
+      (= (* principal 1000) (nth 5 row))
+      (= (nth 6 rec) 1) (= (nth 3 row) (nth 0 rec))
+      (= (nth 6 row) (nth 3 rec)) (= (nth 7 row) (nth 5 rec))
+      (= (nth 5 row) (governed-deed-value rec (nth 4 row)))
+      (is-size-b32 (nth 7 (nth 8 market))) (not (= (nth 7 (nth 8 market)) ZERO_B32))
+      (is-size-b32 nonce) (is-size-b32 (nth 0 vault)) (is-size-b32 (nth 1 vault))
+      (is-size-b32 (nth 4 vault)) (is-size-b32 (nth 5 vault))
+      (not (= (nth 5 vault) ZKPASSPORT_EMPTY_ATTEST_ROOT)) (= (nth 6 vault) (zk-policy stat))
+      (= dest (p2-vault-hash mine market (nth 0 vault)))
+      (= op (sha256tree (list "RESERVE_STABLE_SALE_V1" (nth 0 (nth 8 market)) id (nth 1 row)
+               (nth 0 row) (nth 10 stat) dest (nth 1 vault) nonce principal company rewards deadline
+               (sha256tree evidence))))
+      (is-uint64 (+ seq 1)) (is-uint64 (+ assets (* principal 1000)))
+      (list
+        (list CREATE_COIN (compute-inner-ph self mine stat market (sha256tree (remove-record (nth 0 row) inv))
+              boot (- nav (nth 5 row)) (+ assets (* principal 1000)) liabilities (- count 1) total reserve (+ seq 1)) 1)
+        (statutes-evidence-condition id econ rec (nth 0 evidence)
+             (nth 1 evidence) (nth 2 evidence) (nth 3 evidence) (nth 4 evidence) (nth 5 evidence)
+             (nth 6 evidence) (nth 7 evidence) stat market)
+        (vault-operation-condition mine stat market op
+             (nth 0 vault) (nth 1 vault) (nth 2 vault) (nth 3 vault) (nth 4 vault) (nth 5 vault) (nth 6 vault))
+        (list ASSERT_COIN_ANNOUNCEMENT (sha256 (nth 1 row) (deed-release-message (nth 2 row) RC_OFFER)))
+        (list CREATE_PUZZLE_ANNOUNCEMENT (pool-release-message id (nth 1 row) (nth 2 row) RC_OFFER))
+        ; The standard singleton offer recreates the exact deed in its buyer's p2-vault.
+        (list ASSERT_CONCURRENT_SPEND (sha256 (nth 1 row)
+            (calculate_full_puzzle_hash (deed-singleton-struct mine market (nth 0 row)) RC_OFFER) 1))
+        (list ASSERT_PUZZLE_ANNOUNCEMENT (sha256
+            (calculate_full_puzzle_hash (deed-singleton-struct mine market (nth 0 row)) RC_OFFER)
+            (sha256tree (c nonce (list (list dest 1 (list dest)))))))
+        (cc-offer-announcement (nth 10 stat) op (sale-pay stat principal company rewards))
+        (list ASSERT_SECONDS_ABSOLUTE (nth 4 rec)) (list ASSERT_BEFORE_SECONDS_ABSOLUTE deadline)
+        (list CREATE_PUZZLE_ANNOUNCEMENT (concat PROTOCOL_PREFIX (sha256tree (list SWAP_OPERATION_TAG op))))
+        (list CREATE_COIN_ANNOUNCEMENT (concat PROTOCOL_PREFIX (sha256tree (list SWAP_OPERATION_TAG op))))
+        (list REMARK "RESERVE_STABLE_SALE_V1" id (nth 0 row) dest principal company rewards))))
+  (defun sale-check (self mine stat market root boot nav assets liabilities count total reserve seq id
+                 inv deed parent econ rec evidence vault dest deadline nonce principal company rewards op)
+    (assert (= (length evidence) 8) (= (length vault) 7) (= (length rec) 7)
+      (= (cat-mod market) RC_CAT) (= (offer-mod market) RC_OFFER)
+      (validate-common root boot nav assets liabilities count total reserve seq inv econ rec
+        (nth 0 evidence) deadline (nth 1 evidence) (nth 2 evidence) (nth 3 evidence)
+        (nth 4 evidence) (nth 5 evidence) (nth 6 evidence) (nth 7 evidence))
+      (= (nth 1 (find-record deed inv))
+         (expected-custody-coin-id mine market parent deed (nth 2 (find-record deed inv))))
+      (= company (protocol-fee principal econ)) (= rewards (rewards-fee principal econ))
+      (sale-authorize self mine stat market root boot nav assets liabilities count total reserve seq id
+        inv (find-record deed inv) econ rec evidence vault dest deadline nonce principal company rewards op)))
+)

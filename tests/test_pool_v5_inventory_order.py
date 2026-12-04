@@ -61,7 +61,15 @@ def test_legacy_pool_module_remains_exact_and_unknown_versions_reject():
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(5))==5
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(6))==6
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(7))==7
-    for invalid in (True,'5',3,8):
+    # New generations are opt-in; their actual compiled modules must round-trip.
+    for version, expected_hash in (
+        (8, '0c8b990d5dd6b47bedcb37abefb4aa69b554f9de8045ebe9000f0ffff0d9908a'),
+        (9, '366c1e6ddde3cb089db011d247c2ba1c9a068e4999b422cf887fdcb80eefef29'),
+    ):
+        module_hash = pool_v4_inner_mod_hash(version)
+        assert module_hash.hex() == expected_hash
+        assert pool_puzzle_version_for_hash(module_hash) == version
+    for invalid in (True, '5', '8', 3, 10):
         with pytest.raises(ValueError,match='unsupported'):
             pool_v4_inner_mod_hash(invalid)
     with pytest.raises(ValueError,match='unsupported'):

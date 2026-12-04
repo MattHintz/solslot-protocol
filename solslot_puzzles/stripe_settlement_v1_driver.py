@@ -156,11 +156,11 @@ class PrimaryMintTermsV3:
     generation_batch_bindings: bytes | None = None
 
     def __post_init__(self) -> None:
-        if type(self.inventory_version) is not int or self.inventory_version not in (1, 2, 3, 4):
+        if type(self.inventory_version) is not int or self.inventory_version not in (1, 2, 3, 4, 5):
             raise PaymentArtifactError("unsupported inventory puzzle version")
-        if self.inventory_version in (3, 4) and self.network != "testnet11":
+        if self.inventory_version in (3, 4, 5) and self.network != "testnet11":
             raise PaymentArtifactError("alpha test-token inventory requires Chia Testnet11")
-        if self.inventory_version == 4:
+        if self.inventory_version in (4, 5):
             if (not isinstance(self.generation_batch_bindings, bytes)
                     or not 0 < len(self.generation_batch_bindings) <= 4096):
                 raise PaymentArtifactError('generation inventory requires its immutable batch bindings')
@@ -549,20 +549,24 @@ def stripe_settlement_receipt_solution(
     )
 
 
+def _native_batch_receipt_children(batch: PurchaseBatchV1) -> list[list[bytes32]]:
+    """Encode V1's signed CLVM integer order. The public batch keeps byte order."""
+    ordered = sorted(
+        batch.artifacts,
+        key=lambda artifact: int.from_bytes(artifact.deed_launcher_id, "big", signed=True),
+    )
+    return [
+        [artifact.artifact_hash, artifact.purchase_id, artifact.deed_launcher_id, artifact.collection_id]
+        for artifact in ordered
+    ]
+
+
 def curry_purchase_batch_settlement_receipt(
     terms: PurchaseBatchSettlementTermsV1,
 ) -> Program:
     receipt = terms.receipt
     batch = receipt.batch
-    children = [
-        [
-            artifact.artifact_hash,
-            artifact.purchase_id,
-            artifact.deed_launcher_id,
-            artifact.collection_id,
-        ]
-        for artifact in batch.artifacts
-    ]
+    children = _native_batch_receipt_children(batch)
     return purchase_batch_settlement_receipt_v1_mod().curry(
         batch.batch_hash,
         batch.purchase_id,
@@ -650,7 +654,7 @@ def _mint_immutable_args(terms: PrimaryMintTermsV3) -> tuple[object, ...]:
 
 
 def make_inventory_available_inner(terms: PrimaryMintTermsV3) -> Program:
-    if terms.inventory_version == 4:
+    if terms.inventory_version in (4, 5):
         from .generation_primary_inventory import inventory_inner
         return inventory_inner(terms, Program.from_bytes(terms.generation_batch_bindings))
     mod = (mint_offer_inventory_available_v1_mod() if terms.inventory_version == 1 else
@@ -669,7 +673,10 @@ def make_mint_offer_v5_inner(
     reservation: InventoryReservationV1,
 ) -> Program:
     assert_artifact_matches_terms(reservation.artifact, terms)
-    mod = Program.from_bytes(_MINT_OFFER_V6_MOD_BYTES) if terms.inventory_version in (3, 4) else mint_offer_delegate_v5_mod()
+    if terms.inventory_version == 5:
+        mod = load_puzzle('generation_primary_reserved_v1.clsp')
+    else:
+        mod = Program.from_bytes(_MINT_OFFER_V6_MOD_BYTES) if terms.inventory_version in (3, 4) else mint_offer_delegate_v5_mod()
     artifact = reservation.artifact
     return mod.curry(
         bytes32(mod.get_tree_hash()),
@@ -689,6 +696,10 @@ def assert_artifact_matches_terms(
     artifact: PurchaseArtifactV3,
     terms: PrimaryMintTermsV3,
 ) -> None:
+    if terms.inventory_version == 5 and artifact.rail == PaymentRail.EVM_TEST_USD:
+        from .sepolia_primary_payment import is_sepolia_usdc
+        if not is_sepolia_usdc(artifact):
+            raise PaymentArtifactError('generation inventory requires Circle test USDC on its exact Sepolia chain')
     if terms.inventory_version in (3, 4) and artifact.rail == PaymentRail.EVM_TEST_USD:
         from .alpha_payment_profile import is_alpha_payment_tuple
         if not is_alpha_payment_tuple(artifact.network, artifact.rail_chain_id,
@@ -739,8 +750,16 @@ def inventory_terms_for_puzzle_hash(
     singleton lineage. This never migrates a coin or accepts a custom module.
     """
     _smart_deed_driver(terms, deed_singleton_struct)
-    for version in ((1, 2, 3, 4) if terms.network == "testnet11" and terms.generation_batch_bindings else (1, 2, 3) if terms.network == "testnet11" else (1, 2)):
+    for version in ((1, 2, 3, 4, 5) if terms.network == "testnet11" and terms.generation_batch_bindings else (1, 2, 3) if terms.network == "testnet11" else (1, 2)):
         candidate = replace(terms, inventory_version=version)
+        if version == 5:
+            from .generation_primary_inventory import inventory_module
+            from .sepolia_primary_payment import is_sepolia_usdc
+            bindings = Program.from_bytes(terms.generation_batch_bindings)
+            if not list(bindings.as_iter()) or inventory_module(bindings) != load_puzzle('generation_primary_inventory_v2.clsp'):
+                continue
+            if reservation is not None and reservation.artifact.rail == PaymentRail.EVM_TEST_USD and not is_sepolia_usdc(reservation.artifact):
+                continue
         # A reservation from another network cannot be reinterpreted as V3.
         if reservation is not None and version in (3, 4) and reservation.artifact.rail == PaymentRail.EVM_TEST_USD:
             from .alpha_payment_profile import is_alpha_payment_tuple
@@ -2350,15 +2369,7 @@ def purchase_batch_settlement_authorization_message(
 ) -> bytes32:
     receipt = terms.receipt
     batch = receipt.batch
-    children = [
-        [
-            artifact.artifact_hash,
-            artifact.purchase_id,
-            artifact.deed_launcher_id,
-            artifact.collection_id,
-        ]
-        for artifact in batch.artifacts
-    ]
+    children = _native_batch_receipt_children(batch)
     return bytes32(
         Program.to(
             [

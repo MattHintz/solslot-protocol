@@ -228,7 +228,7 @@ def _component(state):
     if isinstance(state, Governance):
         from solslot_puzzles import load_puzzle
         return Component(state.component_id, state.sgt.governance_launcher_id,
-            load_puzzle('generation_governance_v1.clsp').get_tree_hash(), state.module_hash, state.version, state.compatibility)
+            load_puzzle(state.kernel_name).get_tree_hash(), state.module_hash, state.version, state.compatibility)
     if isinstance(state, (GenerationMint, GenerationParameters, GenerationPool)):
         return state.component()
     raise ValueError('component requires its supported economic boundary builder')

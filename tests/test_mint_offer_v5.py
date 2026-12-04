@@ -470,7 +470,8 @@ def test_v5_native_batch_bundles_two_exact_smartdeeds_in_one_offer(quantity, cat
         assert len({c.parent_coin_info for c in issuer_payouts}) == quantity
 
 
-def test_v5_stripe_batch_delivers_two_exact_smartdeeds_atomically() -> None:
+@pytest.mark.parametrize("launcher_bytes", [(101, 102), (200, 201), (128, 127)])
+def test_v5_stripe_batch_delivers_two_exact_smartdeeds_atomically(launcher_bytes) -> None:
     artifacts = tuple(
         build_stripe_purchase_artifact_v3(
             network="testnet11",
@@ -489,7 +490,7 @@ def test_v5_stripe_batch_delivers_two_exact_smartdeeds_atomically() -> None:
             authorization_expires_at=1_800_000_600,
             quote_expires_at=1_800_000_300,
         )
-        for seed in (101, 102)
+        for seed in launcher_bytes
     )
     batch = build_purchase_batch_v1(
         batch_nonce=b32(103),

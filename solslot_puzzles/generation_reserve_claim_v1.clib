@@ -1,0 +1,82 @@
+; Opt-in kernel for NEW generations. All price and accounting quantities are
+; integers. The eleventh immutable statutes field is the one admitted native
+; 3-decimal, USD-accounted CAT. This is not an oracle or an asset allowlist.
+(
+  (defconstant RC_TREASURY 0xdf97cfa290aa092f6b2d725ff5fb4c883e9d2b5201043a25af925d9bd4d723a9)
+  (defconstant RC_LEAF 0x78a759362ae12e73aee1986043fb6e8e0df21ed6e104ed0dc0bd2831c10816dc)
+  (defconstant RC_CAT 0x37bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7a)
+  (defconstant RC_OFFER 0xcfbfdeed5c4ca2de3d0bf520b9cb4bb7743a359bd2e6a188d19ce7dffc21d3e7)
+  (defconstant RC_SINGLETON 0x7faa3253bfddd1e0decb0906b2dc6247bbc4cf608f58345d173adb63e8b47c9f)
+
+  (defun rc-cat (asset inner)
+    (curry_hashes RC_CAT (sha256 1 RC_CAT) (sha256 1 asset) inner))
+  (defun rc-treasury (gov asset launcher)
+    (rc-cat asset (curry_hashes RC_TREASURY
+      (sha256 1 RC_TREASURY) (sha256tree gov) (sha256 1 RC_CAT) (sha256 1 asset)
+      (sha256 1 RC_OFFER) (sha256 1 RC_LEAF) (sha256 1 RC_SINGLETON)
+      (sha256 1 launcher))))
+  (defun rc-leaf (asset launcher row settlement gross)
+    (rc-cat asset (curry_hashes RC_LEAF (sha256 1 RC_LEAF) (sha256 1 RC_CAT)
+      (sha256 1 asset) (sha256 1 RC_OFFER) (sha256 1 RC_SINGLETON)
+      (sha256 1 launcher) (sha256 1 (nth 3 row)) (sha256 1 settlement)
+      (sha256 1 (nth 0 row)) (sha256 1 (nth 2 row)) (sha256tree (nth 4 row))
+      (sha256tree gross))))
+  ; Use standard Chia offer payments. Omit zero-valued fee coins, and keep
+  ; sub-unit fee remainders in backing. Never exceed the respective fee rates.
+  (defun rc-add-payment (dest amount memo rest)
+    (if amount (c (list dest amount memo) rest) rest))
+  (defun rc-payments (statutes market row settlement net rewards company)
+    (rc-add-payment (protocol-treasury statutes) net
+      (list (protocol-treasury statutes) settlement (nth 0 row))
+      (rc-add-payment (nth 11 statutes) rewards
+        (list (nth 11 statutes) settlement (nth 0 row))
+        (rc-add-payment (company-revenue statutes) company
+          (list (company-revenue statutes) settlement (nth 0 row)) ()))))
+  (defun rc-finish (kernel mine statutes market next-root bootstrap nav assets liabilities
+                    count total reserve sequence pool-id row leaf-id gross settlement net rewards company)
+    (assert
+      (is-uint64 (+ assets (* 1000 net))) (is-uint64 (+ sequence 1))
+      (list
+        (list CREATE_COIN (compute-inner-ph kernel mine statutes market next-root bootstrap
+            (- nav (nth 5 row)) (+ assets (* 1000 net)) liabilities (- count 1)
+            total reserve (+ sequence 1)) 1)
+        (list ASSERT_CONCURRENT_SPEND leaf-id)
+        (list ASSERT_CONCURRENT_SPEND (sha256 leaf-id (rc-cat (nth 10 statutes) RC_OFFER) gross))
+        (list ASSERT_COIN_ANNOUNCEMENT (sha256 (nth 1 row) (deed-release-message (nth 2 row) RC_OFFER)))
+        (list CREATE_PUZZLE_ANNOUNCEMENT (pool-release-message pool-id (nth 1 row) (nth 2 row) RC_OFFER))
+        (list ASSERT_PUZZLE_ANNOUNCEMENT
+          (sha256 (rc-cat (nth 10 statutes) RC_OFFER)
+            (sha256tree (c (sha256tree (list "SOLSLOT_RESERVE_CLAIM_V1" pool-id (nth 1 row) leaf-id))
+              (rc-payments statutes market row settlement net rewards company)))))
+        (list REMARK "SOLSLOT_RESERVE_CLAIM_V1" (nth 0 row) (nth 2 row) settlement
+          (nth 10 statutes) leaf-id gross net rewards company (nth 5 row) next-root))))
+  ; The funded leaf MUST be a child of the canonical governance treasury for
+  ; this asset / deed launcher. Merely offering a CAT with matching memos does
+  ; not authorize retiring a deed. The existing leaf enforces the terminal
+  ; singleton and the notarized payment for this exact deed.
+  (defun rc-check (kernel mine statutes market root bootstrap nav assets liabilities
+          count total reserve sequence id inventory row custody-parent settlement
+          treasury-parent funded-total gross)
+    (assert (= (length row) 9)
+      (= (sha256tree inventory) root) (valid_inventory inventory ())
+      (= (inventory-count inventory) count) (= (inventory-nav inventory) nav)
+      (= (f mine) RC_SINGLETON) (= (cat-mod market) RC_CAT) (= (offer-mod market) RC_OFFER)
+      (= (nth 1 row) (expected-custody-coin-id mine market custody-parent (nth 0 row) (nth 2 row)))
+      (is-size-b32 custody-parent) (is-size-b32 settlement) (not (= settlement ZERO_B32))
+      (is-size-b32 treasury-parent) (is-uint64 funded-total) (is-uint64 gross)
+      (> gross 0) (gte funded-total gross)
+      (rc-finish kernel mine statutes market (sha256tree (remove-record (nth 0 row) inventory))
+        bootstrap nav assets liabilities count total reserve sequence id row
+        (sha256
+          (sha256 treasury-parent (rc-treasury (statutes-gov-struct statutes) (nth 10 statutes)
+                                               (deed-launcher-puzhash market)) funded-total)
+          (rc-leaf (nth 10 statutes) (deed-launcher-puzhash market) row settlement gross) gross)
+        gross settlement (- gross (/ (* gross 30) 10000) (/ (* gross 70) 10000))
+        (/ (* gross 30) 10000) (/ (* gross 70) 10000))))
+  (defun rc-claim (kernel mine statutes market root bootstrap nav assets liabilities count total reserve
+                   sequence id args)
+    (assert (= (length args) 7)
+      (rc-check kernel mine statutes market root bootstrap nav assets liabilities count total reserve sequence
+        id (nth 0 args) (find-record (nth 1 args) (nth 0 args))
+        (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args))))
+)

@@ -35,8 +35,12 @@ _MOD: Program | None = None
 
 
 def pool_v4_inner_mod(version: int = 4) -> Program:
-    if type(version) is not int or version not in (4, 5, 6, 7):
+    if type(version) is not int or version not in (4, 5, 6, 7, 8, 9):
         raise ValueError("unsupported pool puzzle version")
+    if version == 9:
+        return load_puzzle("generation_pool_reserve_sale_v5.clsp")
+    if version == 8:
+        return load_puzzle("generation_pool_available_cash_v4.clsp")
     if version == 7:
         return load_puzzle("generation_pool_v2.clsp")
     if version == 6:
@@ -54,7 +58,7 @@ def pool_v4_inner_mod_hash(version: int = 4) -> bytes32:
 
 
 def pool_puzzle_version_for_hash(module_hash: bytes32) -> int:
-    for version in (4, 5, 6, 7):
+    for version in (4, 5, 6, 7, 8, 9):
         if module_hash == pool_v4_inner_mod_hash(version):
             return version
     raise ValueError("unsupported pool inner module hash")
@@ -124,7 +128,7 @@ def make_pool_v4_inner(
     state: SolsPoolStateV4,
 ) -> Program:
     state.economics.validate()
-    if config.pool_puzzle_version in (6, 7):
+    if config.pool_puzzle_version in (6, 7, 8, 9):
         from solslot_puzzles.generation_pool import generation_pool_inner
         return generation_pool_inner(config, state)
     return pool_v4_inner_mod(config.pool_puzzle_version).curry(

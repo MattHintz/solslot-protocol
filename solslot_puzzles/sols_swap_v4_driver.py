@@ -385,10 +385,10 @@ def _assert_driver_config(config: PoolV4Config) -> None:
         "offer": OFFER_MOD_HASH,
         "p2_vault": bytes32(load_puzzle("p2_vault.clsp").get_tree_hash()),
         "vault": load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
-                 if config.pool_puzzle_version in (6, 7) else vault_v2_inner_mod_hash(),
+                 if config.pool_puzzle_version in (6, 7, 8, 9) else vault_v2_inner_mod_hash(),
         "p2_pool": bytes32(load_puzzle("p2_pool_v2.clsp").get_tree_hash()),
         "statutes": (load_puzzle('generation_statutes_v1.clsp').get_tree_hash()
-                     if config.pool_puzzle_version in (6, 7) and config.statutes_inner_mod_hash==load_puzzle('generation_statutes_v1.clsp').get_tree_hash()
+                     if config.pool_puzzle_version in (6, 7, 8, 9) and config.statutes_inner_mod_hash==load_puzzle('generation_statutes_v1.clsp').get_tree_hash()
                      else protocol_statutes_inner_mod_hash()),
     }
     actual = {
@@ -752,6 +752,7 @@ def _assemble_sols_to_deed_protocol(
     custody_lineage_proof: LineageProof,
     quote_expires_at: int,
     statutes_source: "GenerationStatutesSource | None" = None,
+    funding_witness=None,
 ) -> _SolsSwapComponents:
     """Build the protocol half from live singleton coins and reviewed state."""
     _assert_driver_config(config)
@@ -837,7 +838,7 @@ def _assemble_sols_to_deed_protocol(
         quote_expires_at=quote_expires_at,
         lineage_proof=vault_lineage_proof,
         signature_data=vault_signature_data,
-        generation_vault=config.pool_puzzle_version in (6, 7),
+        generation_vault=config.pool_puzzle_version in (6, 7, 8, 9),
     )
 
     pool_inner = make_pool_v4_inner(config, receipt.current_state)
@@ -863,6 +864,11 @@ def _assemble_sols_to_deed_protocol(
         quote_expires_at=quote_expires_at,
         destination_p2_vault_hash=destination,
     )
+    if config.pool_puzzle_version == 9:
+        if funding_witness is None: raise SolsSwapOfferError("Current collection funding witness required")
+        base=list(pool_inner_solution.as_iter())
+        pool_inner_solution=Program.to([*base[:4], [*base[4].as_iter(), funding_witness[0]]])
+    elif funding_witness is not None: raise SolsSwapOfferError("Unexpected funding witness")
     pool_spend = make_spend(
         pool_coin,
         pool_full,
@@ -1074,7 +1080,7 @@ def _assemble_deed_to_sols_protocol(
         )
     smart_deed_hash = bytes32(smart_deed_inner.get_tree_hash())
     vault_constructor = puzzle_for_vault_v2_full
-    if config.pool_puzzle_version in (6, 7):
+    if config.pool_puzzle_version in (6, 7, 8, 9):
         from solslot_puzzles.generation_vault import vault_inner as generation_vault_inner
         def vault_constructor(**kwargs):
             return puzzle_for_singleton(kwargs['vault_launcher_id'], generation_vault_inner(**kwargs))
@@ -1192,7 +1198,7 @@ def _assemble_deed_to_sols_protocol(
         quote_expires_at=quote_expires_at,
         lineage_proof=vault_lineage_proof,
         signature_data=vault_signature_data,
-        generation_vault=config.pool_puzzle_version in (6, 7),
+        generation_vault=config.pool_puzzle_version in (6, 7, 8, 9),
         deed_launcher_id=receipt.record.deed_launcher_id,
         p2_vault_coin_id=p2_vault_deed_coin.name(),
         smart_deed_inner_puzzle_hash=smart_deed_hash,
@@ -1238,7 +1244,7 @@ def _assemble_deed_to_sols_protocol(
         ),
     )
 
-    pool_token_tail = load_puzzle("generation_sols_tail_v1.clsp" if config.pool_puzzle_version in (6, 7) else "pool_token_tail.clsp").curry(
+    pool_token_tail = load_puzzle("generation_sols_tail_v1.clsp" if config.pool_puzzle_version in (6, 7, 8, 9) else "pool_token_tail.clsp").curry(
         SINGLETON_MOD_HASH,
         config.pool_launcher_id,
         SINGLETON_LAUNCHER_HASH,
@@ -1470,6 +1476,7 @@ def prepare_unsigned_sols_to_deed_swap(
     custody_lineage_proof: LineageProof,
     quote_expires_at: int,
     statutes_source: "GenerationStatutesSource | None" = None,
+    funding_witness=None,
 ) -> UnsignedSolsSwapEvidence:
     """Prepare protocol evidence only; owner authorization and funding remain pending."""
     parts = _assemble_sols_to_deed_protocol(
@@ -1480,6 +1487,7 @@ def prepare_unsigned_sols_to_deed_swap(
         pause=pause,
         statutes_state=statutes_state,
         statutes_source=statutes_source,
+        funding_witness=funding_witness,
         statutes_coin=statutes_coin,
         statutes_launcher_id=statutes_launcher_id,
         statutes_lineage_proof=statutes_lineage_proof,
@@ -1505,6 +1513,8 @@ def prepare_unsigned_sols_to_deed_swap(
     producer = buyer_offer.coin_spends()[0]
     base = (producer, *parts.coin_spends)
     roles = ("sols_payment", "statutes", "vault", "pool", "deed_custody") + (("pause_registry",) if statutes_source else ())
+    if funding_witness is not None:
+        base=(*base, funding_witness[1]); roles=(*roles,"funding_registry")
     backing = 0
     return _unsigned_swap_evidence(parts=parts, base=base, roles=roles, producer=producer,
         auth_type=vault_auth_type, direction="SOLS_TO_DEED", backing=backing)

@@ -1,0 +1,8 @@
+; Chia payment artifacts carry a 20-byte source token left-padded to 32 bytes.
+; Keep chain and token paired in each branch. Both test assets have six decimals.
+(
+  (defun-inline sepolia-usdc-pair (chain asset)
+    (or
+      (and (= chain 84532) (= asset 0x000000000000000000000000036cbd53842c5426634e7929541ec2318f3dcf7e))
+      (and (= chain 11155111) (= asset 0x0000000000000000000000001c7d4b196cb0c7b01d743fbc6116a902379c7238))))
+)
