@@ -6,12 +6,12 @@
   "parentCommit": "6354601265151049098f87abc9d585e5946595d5",
   "integrationApi": {
     "repository": "MattHintz/solslot-api",
-    "commit": "7799fa8f0ef7481857fb1debc32e70bdc0a03e58"
+    "commit": "37f0acb5f35a19afd550067248bde57f2e411767"
   },
   "sourceSha256": {
     "solslot_puzzles/generation_batch_settlement.py": "1bd639a5da367f2c6708cff06134ce4134040971e1c014325373a7357cf2bb26",
     "tests/test_generation_batch_orders.py": "d007cc3c810ce44d0c142496b83480e1bb856f5d67febc21215a484ad7b94883",
     "tests/test_generation_primary_batch_native.py": "fe92defad69d6fbbd5c1f5abb267ef99cde85d46564b8819349c1de90667e1fc",
-    "tests/test_generation_primary_batch_api_native.py": "c198c147312d04090f4b5f2d9d04d085aad9928706d05d249a47c4e136d6f3cb"
+    "tests/test_generation_primary_batch_api_native.py": "b89382e9e9b63014fbc45d8c5fb5aa9f4c5d3c5a9cc82b31a511b13feba1b5dd"
   }
 }

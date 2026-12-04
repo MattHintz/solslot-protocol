@@ -51,6 +51,14 @@ async def test_independent_api_reconstruction_matches_native_two_deed_batch(gene
         expiresAt=kwargs['expires_at'],signerIndices=(0,1),registryCoinId=h(kwargs['registry_tip'].coin.name()),
         poolCoinId=h(kwargs['pool_tip'].coin.name()),statutesCoinId=h(kwargs['statutes_tip'].coin.name()))
     settings=SimpleNamespace(network='testnet11',deployment_generation_id=h(sgt.generation),generation_chain_anchor_hash=h(b32(77)))
+    if not native:
+        from solslot_api.generation_sols_batch_assets import BatchCatPolicy
+        asset_id=h(kwargs['orders'][0].payment_asset)
+        # Explicitly authorize only the CAT minted in this simulation.
+        settings.payment_oracle_allowed_cat_asset_ids=[asset_id]
+        settings.generation_sols_batch_cat_policy=BatchCatPolicy.model_validate({
+            'network':'testnet11','generationId':h(sgt.generation),
+            'assets':[{'assetId':asset_id,'decimals':kwargs['decimals']}]})
     resolved,evidence=await resolve_batch(claim,settings=settings,anchor=anchor,provider=NativeProvider(c),
         clock=lambda:int(c['sim'].timestamp),signature_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
     assert resolved.bundle==settlement.bundle
