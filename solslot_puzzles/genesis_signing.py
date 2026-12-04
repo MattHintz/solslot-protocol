@@ -83,8 +83,16 @@ def genesis_admin_enrollment_typed_data(
         raise ValueError("genesis administrator enrollment is restricted to testnet11")
     if expires_at <= 0:
         raise ValueError("expires_at must be positive")
+    return _enrollment_envelope(
+        ceremony_id, slot, wallet, nonce, expires_at, network,
+        _domain(chain_id, generation_id=generation_id), generation_id
+    )
+
+
+def _enrollment_envelope(ceremony_id, slot, wallet, nonce, expires_at,
+                         network, domain, generation_id):
     return {
-        "domain": _domain(chain_id, generation_id=generation_id),
+        "domain": domain,
         "primaryType": ADMIN_ENROLLMENT_TYPE,
         "types": {
             "EIP712Domain": _domain_fields(generation_id),
@@ -106,6 +114,44 @@ def genesis_admin_enrollment_typed_data(
             "network": network,
         },
     }
+
+
+def mainnet_genesis_admin_enrollment_typed_data(
+    *, ceremony_id: bytes32 | str, slot: int, wallet: str, nonce: bytes32 | str,
+    expires_at: int, chain_id: int, generation_id: bytes32 | str,
+    release_hash: bytes32 | str,
+) -> dict[str, Any]:
+    """First-time mainnet enrollment only. Public inputs come from the selected release.
+
+    The release selects the EVM signing chain. That chain ID alone does not
+    identify Chia mainnet. Bind both chains and the immutable release.
+    Enrollment is separate from approving an issuance plan or a receiving vault.
+    """
+    from .eip712_helpers import MAINNET_GENESIS_CHALLENGE
+
+    if type(slot) is not int or slot not in (1, 2, 3):
+        raise ValueError("administrator slot must be 1, 2, or 3")
+    if type(expires_at) is not int or not 0 < expires_at < 2**64:
+        raise ValueError("expiration must be a positive uint64")
+    if type(chain_id) is not int or chain_id not in (1, 8453):
+        raise ValueError("a production EVM signing chain must be explicitly selected")
+    generation = _hex32(generation_id, "generation_id")
+    release = _hex32(release_hash, "release_hash")
+    domain = {"name": EIP712_DOMAIN_NAME, "version": EIP712_DOMAIN_VERSION,
+              "chainId": chain_id, "salt": generation}
+    envelope = _enrollment_envelope(ceremony_id, slot, wallet, nonce, expires_at,
+                                    "mainnet", domain, generation)
+    legacy_type = envelope["primaryType"]
+    name = "SolslotMainnetFounderEnrollment"
+    envelope["primaryType"] = name
+    envelope["types"][name] = envelope["types"].pop(legacy_type) + [
+        {"name": "chiaGenesisChallenge", "type": "bytes32"},
+        {"name": "releaseHash", "type": "bytes32"},
+    ]
+    envelope["message"].update(
+        chiaGenesisChallenge="0x" + MAINNET_GENESIS_CHALLENGE.hex(), releaseHash=release
+    )
+    return envelope
 
 
 def genesis_plan_signing_typed_data(
