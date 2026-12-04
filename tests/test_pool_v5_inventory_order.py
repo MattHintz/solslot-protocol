@@ -61,7 +61,15 @@ def test_legacy_pool_module_remains_exact_and_unknown_versions_reject():
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(5))==5
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(6))==6
     assert pool_puzzle_version_for_hash(pool_v4_inner_mod_hash(7))==7
-    for invalid in (True,'5',3,8):
+    from solslot_puzzles import load_puzzle
+    additions = {8: 'generation_pool_available_cash_v4.clsp',
+                 9: 'generation_pool_reserve_sale_v5.clsp',
+                 10: 'generation_pool_mainnet_reserve_sale_candidate.clsp'}
+    for version, puzzle in additions.items():
+        candidate = load_puzzle(puzzle).get_tree_hash()
+        assert pool_v4_inner_mod_hash(version) == candidate
+        assert pool_puzzle_version_for_hash(candidate) == version
+    for invalid in (True, '5', 3, 8.0, 11):
         with pytest.raises(ValueError,match='unsupported'):
             pool_v4_inner_mod_hash(invalid)
     with pytest.raises(ValueError,match='unsupported'):
