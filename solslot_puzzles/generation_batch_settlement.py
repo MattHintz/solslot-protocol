@@ -14,6 +14,7 @@ from chia.wallet.conditions import CreateCoin
 from chia.wallet.lineage_proof import LineageProof
 from chia.wallet.puzzles.p2_conditions import puzzle_for_conditions
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_MOD, SINGLETON_MOD_HASH, SINGLETON_LAUNCHER_HASH, solution_for_singleton
+from solslot_puzzles.native_offer_file import aggregate_offers
 from chia.wallet.trading.offer import Offer, NotarizedPayment, OFFER_MOD_HASH
 from chia.wallet.wallet_spend_bundle import WalletSpendBundle
 from chia_rs import AugSchemeMPL,Coin, G2Element, SpendBundle
@@ -57,6 +58,7 @@ class PrimaryBatchSettlement:
     routings: tuple = ()
     primary_spends: tuple = ()
     buyer_change: tuple = ()
+    funding_tip: object | None = None
 
 
 def allocate_buyer_change(orders, price):
@@ -107,7 +109,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
                        statutes, statutes_tip, registry, registry_tip, sgt_bindings,
                        collections, oracles, routes, inventory, reserve_coin,
                        reserve_lineage, decimals, expires_at, signer_indices=(0, 1),
-                       validator_signature=None, signed_price=None, _shared=None):
+                       validator_signature=None, signed_price=None, _shared=None, governance=None, governance_tip=None):
     batch = combine_buyer_orders(tuple(orders))
     config = pool.config(); terms = inventory_item.terms
     if (batch.generation != pool.generation or statutes.generation != pool.generation
@@ -124,7 +126,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
     bindings = batch_bindings(generation=pool.generation, pool_id=pool.launcher_id,
         sgt=sgt_bindings, statutes_id=statutes.launcher_id,
         treasury=pool.company_revenue_puzzle_hash or pool.permanent.permanent_rules.protocol_treasury_puzzle_hash,
-        pool_kernel_version=2 if config.pool_puzzle_version == 7 else 1,
+        pool_kernel_version=config.kernel_version,
         oracle_pubkeys=tuple(v.as_atom() for v in list(inventory_item.inner.uncurry()[1].as_iter())[-1].at('rrrrrrrf').as_iter()))
     source_inner = inventory_inner(terms, bindings)
     if source_inner != inventory_item.inner:
@@ -139,7 +141,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
     if not isinstance(signed_price,SignedPrimaryPrice):
         raise ValueError('primary settlement requires the existing two-source, two-signer live price')
     price_keys=tuple(v.as_atom() for v in bindings.at('rrrrrrrf').as_iter())
-    signed_price.verify(price_keys,asset=asset,decimals=decimals,expires_at=expires_at,maximum_age=statutes.values[1])
+    signed_price.verify(price_keys,asset=asset,decimals=decimals,expires_at=expires_at,maximum_age=statutes.values[1],network=terms.network)
     oracle=signed_price.round
     price=oracle.price_usd_minor_per_asset
     if statutes.values[2:5]!=(100,70,30):
@@ -191,7 +193,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         oracle.source_evidence_root, expires_at, sd.get_tree_hash(), operation]).get_tree_hash()
     routing = PrimaryFeeRouting(sgt_bindings, statutes.launcher_id, asset, source_full.get_tree_hash(),
         route, terms.base_amount_minor, local_payment,
-        terms.protocol_puzhash if config.pool_puzzle_version == 7 else terms.protocol_treasury_puzzle_hash,
+        terms.protocol_puzhash if config.pool_puzzle_version in (7, 8, 9, 10) else terms.protocol_treasury_puzzle_hash,
         pool.company_revenue_puzzle_hash or config.permanent_rules.protocol_treasury_puzzle_hash, statutes.inner().get_tree_hash(), statutes.values)
     payment_parent = original.get_offered_coins()[batch.payment_asset][0]
     settlement_destination, settlement_amount = routing.inner().get_tree_hash(), local_payment
@@ -228,7 +230,13 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         plan[0][0], plan, groups)
     payout_coin = Coin(plan[0][0], payout.get_tree_hash(), uint64(0))
     payout_spend = make_spend(payout_coin, payout, Program.to([]))
-    pool_spend = pool_tip.spend(Program.to([*raw[:3], 3, [*params, groups, plan],
+    extra=[];gov_spends=();funding_tip=None
+    if config.pool_puzzle_version in (9,10):
+        from solslot_puzzles.generation_stable_reserve_sale import guarded_swap_witness
+        proof,gsp=guarded_swap_witness(pool=pool,pool_tip=pool_tip,collection_id=terms.collection_id,
+            operation=operation,governance=governance,governance_tip=governance_tip)
+        extra=[proof];gov_spends=(gsp,);funding_tip=governance_tip.advanced(gsp,governance_tip.inner)
+    pool_spend = pool_tip.spend(Program.to([*raw[:3], 3, [*params, groups, plan, *extra],
         config.policy(), statutes.inner().get_tree_hash()]))
     deed_spend = make_spend(ephemeral, SINGLETON_MOD.curry(structure, sd),
         solution_for_singleton(LineageProof(source_coin.parent_coin_info, source_inner.get_tree_hash(), uint64(1)),
@@ -249,7 +257,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
                 fee_parent.parent_coin_info, fee_parent_inner, fee_parent.amount))]).coin_spends)
     reserve = reserve_inner(generation=pool.generation, registry_id=pool.registry_id,
         pool_id=pool.launcher_id, component_id=pool.component_id,
-        pool_kernel_version=2 if config.pool_puzzle_version == 7 else 1)
+        pool_kernel_version=config.kernel_version)
     reserve_params = Program.to(params)
     tail = load_puzzle('generation_sols_tail_v1.clsp').curry(SINGLETON_MOD_HASH, pool.launcher_id, SINGLETON_LAUNCHER_HASH)
     tail_solution = Program.to([pool_tip.coin.puzzle_hash, pool.inner().get_tree_hash(), pool_tip.coin.name(),
@@ -261,14 +269,14 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         limitations_program_reveal=tail if quote.fresh_sols_mojos_minted else Program.to(0),
         extra_delta=quote.fresh_sols_mojos_minted)]).coin_spends)
     spends = (source_spend, deed_spend, pool_spend, statutes_spend, registry_spend,
-        *(() if _shared is not None else (payout_spend,)), *change_spends, *fee_spends, *reserve_spends)
+        *(() if _shared is not None else (payout_spend,)), *change_spends, *fee_spends, *reserve_spends, *gov_spends)
     drivers = {sols: chia_cat_driver(sols)}
     if batch.payment_asset is not None:
         drivers[batch.payment_asset] = original.driver_dict[batch.payment_asset]
     protocol = Offer({batch.payment_asset: [NotarizedPayment(settlement_destination,
         uint64(settlement_amount), nonce=source_coin.name())]},
         WalletSpendBundle(list(spends), AugSchemeMPL.aggregate([validator_signature or G2Element(),signed_price.aggregate()])), drivers)
-    aggregate = Offer.aggregate([original, protocol])
+    aggregate = aggregate_offers([original, protocol])
     if _shared is None and any(aggregate.arbitrage().values()):
         raise ValueError('batch must balance exactly without an operator surplus')
     native = aggregate.to_valid_spend() if _shared is None else protocol._bundle
@@ -279,7 +287,7 @@ def build_primary_batch(*, orders, inventory_item, inventory_lineage, pool, pool
         source_spend, pool_spend, statutes_spend, registry_spend, custody, fee_coin, payout_spend,
         (pool_tip.advanced(pool_spend,pool.with_economics(receipt.next_state).inner()),
          statutes_tip.advanced(statutes_spend,statutes_tip.inner),registry_tip.advanced(registry_spend,registry_tip.inner)),
-        (receipt,), (custody,), (routing,), (source_spend,), refunds)
+        (receipt,), (custody,), (routing,), (source_spend,), refunds, funding_tip)
 
 
 def build_primary_batches(*, inventory_items, inventory_lineages, validator_signatures=None, **context):
@@ -320,11 +328,12 @@ def build_primary_batches(*, inventory_items, inventory_lineages, validator_sign
                 validator_signature=validator_signatures[index] if validator_signatures else None,
                 _shared={'groups': group_list, 'plan': plan, 'first': index == 0, 'refunds': refunds}, **ctx)
             selected.append(leg)
+            if leg.funding_tip: ctx["governance_tip"]=leg.funding_tip
             reserve_spend = next(s for s in leg.protocol_offer._bundle.coin_spends
                 if s.coin.name() == ctx['reserve_coin'].name())
             reserve = reserve_inner(generation=ctx['pool'].generation, registry_id=ctx['pool'].registry_id,
                 pool_id=ctx['pool'].launcher_id, component_id=ctx['pool'].component_id,
-                pool_kernel_version=2 if ctx['pool'].config().pool_puzzle_version == 7 else 1)
+                pool_kernel_version=ctx['pool'].config().kernel_version)
             next_reserve = [c for c in compute_additions(reserve_spend)
                 if c.puzzle_hash == ctx['reserve_coin'].puzzle_hash]
             if len(next_reserve) != 1: raise ValueError('batch loses its exact remaining protocol reserve')
@@ -362,17 +371,17 @@ def build_primary_batches(*, inventory_items, inventory_lineages, validator_sign
         leg.receipt.operation_hash, int(leg.receipt.deed_to_sols_quote.seller_sols_mojos)] for leg in projected]
     legs = legs_for(groups, plan)
     witness = legs[0].payout_spend
-    protocol = Offer.aggregate([leg.protocol_offer for leg in legs] + [Offer(
+    protocol = aggregate_offers([leg.protocol_offer for leg in legs] + [Offer(
         {sols: extra_payments} if extra_payments else {}, WalletSpendBundle([witness], G2Element()),
         {sols: chia_cat_driver(sols)})])
-    aggregate = Offer.aggregate([original, protocol])
+    aggregate = aggregate_offers([original, protocol])
     if any(aggregate.arbitrage().values()):
         raise ValueError('multi-deed settlement cannot create an operator surplus')
     native = aggregate.to_valid_spend()
     first, last = legs[0], legs[-1]
     return replace(first, protocol_offer=protocol, aggregate_offer=aggregate,
         bundle=SpendBundle(native.coin_spends, native.aggregated_signature),
-        next_pool=last.next_pool, successors=last.successors, receipts=tuple(v.receipt for v in legs),
+        next_pool=last.next_pool, successors=last.successors, funding_tip=last.funding_tip, receipts=tuple(v.receipt for v in legs),
         backing_coins=tuple(v.backing_coin for v in legs),
         routings=tuple(v.routing for v in legs),primary_spends=tuple(v.source_spend for v in legs),
         roles=tuple(role for leg in legs for role in leg.roles))

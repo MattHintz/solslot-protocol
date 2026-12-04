@@ -1,17 +1,17 @@
 """Exact recipient-co-signed deed transfer; no keys, node, or submission."""
 from chia.types.blockchain_format.program import Program
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import puzzle_for_singleton
-from solslot_puzzles import load_puzzle
+from solslot_puzzles.generation_vault import vault_module
 from solslot_puzzles.generation_transactions import NativeOperation,SingletonTip
 from solslot_puzzles.vault_driver import puzzle_for_p2_vault,DEFAULT_IDENTITY_ATTEST_ROOT,eip712_typed_data_for_vault_spend
 from solslot_puzzles.generation_deed_custody import HeldSmartDeedTip
 
 
-def _transfer_context(*,generation,sender,recipient,deed,timestamp):
+def _transfer_context(*,generation,sender,recipient,deed,timestamp,network):
     if not isinstance(deed,HeldSmartDeedTip):
         raise ValueError('transfer requires the actual SmartDeed mint launcher and current lineage')
     for tip in (sender,recipient,deed):tip.validate()
-    module=load_puzzle('vault_singleton_inner_generation_v1.clsp')
+    module=vault_module(network)
     values=[]
     for tip in (sender,recipient):
         mod,args=tip.inner.uncurry();parts=list(args.as_iter())
@@ -34,16 +34,16 @@ def _transfer_context(*,generation,sender,recipient,deed,timestamp):
     return module,source,destination,held,target,operation
 
 
-def review_verified_deed_transfer(*,generation,sender,recipient,deed,timestamp):
-    *_,operation=_transfer_context(generation=generation,sender=sender,recipient=recipient,deed=deed,timestamp=timestamp)
+def review_verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,network="testnet11"):
+    *_,operation=_transfer_context(generation=generation,sender=sender,recipient=recipient,deed=deed,timestamp=timestamp,network=network)
     return {'operationHash':operation,
-        'sender':eip712_typed_data_for_vault_spend(b'm',operation,sender.coin.name()),
-        'recipient':eip712_typed_data_for_vault_spend(b't',operation,recipient.coin.name())}
+        'sender':eip712_typed_data_for_vault_spend(b'm',operation,sender.coin.name(),network=network),
+        'recipient':eip712_typed_data_for_vault_spend(b't',operation,recipient.coin.name(),network=network)}
 
 
-def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_signature=b'',recipient_signature=b''):
+def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_signature=b'',recipient_signature=b'',network="testnet11"):
     module,source,destination,held,target,operation=_transfer_context(
-        generation=generation,sender=sender,recipient=recipient,deed=deed,timestamp=timestamp)
+        generation=generation,sender=sender,recipient=recipient,deed=deed,timestamp=timestamp,network=network)
     sender_spend=sender.spend(Program.to([sender.coin.name(),sender.inner.get_tree_hash(),sender.coin.amount,b'm',
         [deed.launcher_id,deed.coin.name(),timestamp,sender_signature,module.get_tree_hash(),
             [*destination[:5],recipient.inner.get_tree_hash(),recipient.coin.name()]]]))
@@ -53,5 +53,5 @@ def verified_deed_transfer(*,generation,sender,recipient,deed,timestamp,sender_s
         held.get_tree_hash(),deed.coin.amount,target.get_tree_hash(),deed.coin.name()]))
     result=NativeOperation(generation,'TRANSFER_VERIFIED_DEED',(sender_spend,recipient_spend,deed_spend),
         (sender.advanced(sender_spend,sender.inner),recipient.advanced(recipient_spend,recipient.inner),deed.advanced(deed_spend,target)))
-    return result,{'sender':eip712_typed_data_for_vault_spend(b'm',operation,sender.coin.name()),
-        'recipient':eip712_typed_data_for_vault_spend(b't',operation,recipient.coin.name())}
+    return result,{'sender':eip712_typed_data_for_vault_spend(b'm',operation,sender.coin.name(),network=network),
+        'recipient':eip712_typed_data_for_vault_spend(b't',operation,recipient.coin.name(),network=network)}

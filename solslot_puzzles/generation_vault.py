@@ -19,10 +19,26 @@ from solslot_puzzles.vault_v2_driver import puzzle_for_vault_v2_inner
 SPEND_GENERATION_SGT = b'g'
 
 
-def vault_inner(**kwargs) -> Program:
+def vault_module(network: str) -> Program:
+    if network == "testnet11":
+        return load_puzzle("vault_singleton_inner_generation_v1.clsp")
+    if network == "mainnet":
+        return load_puzzle("vault_singleton_inner_generation_mainnet_v1.clsp")
+    raise ValueError("unsupported Chia vault network")
+
+
+def network_for_vault_module(module_hash: bytes32) -> str:
+    """Read the owner domain from the module committed by the confirmed vault or pool."""
+    for network in ("testnet11", "mainnet"):
+        if vault_module(network).get_tree_hash() == module_hash:
+            return network
+    raise ValueError("unrecognized generation custody module")
+
+
+def vault_inner(*, network: str = "testnet11", **kwargs) -> Program:
     # Reuse validated V2 argument construction, preserving all nine bindings.
     _, args = puzzle_for_vault_v2_inner(**kwargs).uncurry()
-    return load_puzzle('vault_singleton_inner_generation_v1.clsp').curry(*args.as_iter())
+    return vault_module(network).curry(*args.as_iter())
 
 
 def sgt_owner(generation: bytes32, vault_launcher: bytes32) -> Program:
@@ -40,14 +56,14 @@ def authorization_hash(generation: bytes32, vault_coin_id: bytes32, sgt_coin_id:
     return Program.to([b'SGT_VAULT_AUTH_V1', generation, vault_coin_id, sgt_coin_id, digest, expires]).get_tree_hash()
 
 
-def signing_data(generation, vault_coin_id, sgt_coin_id, digest, expires) -> dict:
+def signing_data(generation, vault_coin_id, sgt_coin_id, digest, expires, *, network: str = "testnet11") -> dict:
     operation = authorization_hash(generation, vault_coin_id, sgt_coin_id, digest, expires)
-    return eip712_typed_data_for_vault_spend(SPEND_GENERATION_SGT, operation, vault_coin_id)
+    return eip712_typed_data_for_vault_spend(SPEND_GENERATION_SGT, operation, vault_coin_id, network=network)
 
 
-def signing_digest(generation, vault_coin_id, sgt_coin_id, digest, expires) -> bytes:
+def signing_digest(generation, vault_coin_id, sgt_coin_id, digest, expires, *, network: str = "testnet11") -> bytes:
     operation = authorization_hash(generation, vault_coin_id, sgt_coin_id, digest, expires)
-    return signing_message_for_vault_spend(SPEND_GENERATION_SGT, operation, vault_coin_id)
+    return signing_message_for_vault_spend(SPEND_GENERATION_SGT, operation, vault_coin_id, network=network)
 
 
 def authorization_solution(generation, vault_coin, inner, sgt_coin_id, digest, expires, signature=b'') -> Program:

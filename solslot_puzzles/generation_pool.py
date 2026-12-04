@@ -14,12 +14,12 @@ from chia_rs.sized_bytes import bytes32
 
 from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_registry import Component, singleton_struct
-from solslot_puzzles.pool_v4_driver import PoolV4Config
+from solslot_puzzles.pool_v4_driver import PoolV4Config, pool_v4_inner_mod
 from solslot_puzzles.sols_pool_v4 import SolsPoolStateV4
 
 
 def reviewed_pool_policy(module_hash: bytes32) -> Program:
-    for name in ('generation_pool_logic_v1.clsp', 'generation_pool_logic_v2.clsp'):
+    for name in ('generation_pool_logic_v1.clsp', 'generation_pool_logic_v2.clsp', 'generation_available_cash_policy_v1.clsp','generation_reserve_sale_policy_v1.clsp'):
         program = load_puzzle(name)
         if program.get_tree_hash() == module_hash:
             return program
@@ -36,10 +36,37 @@ class GenerationPoolConfig(PoolV4Config):
     compatibility: int = 1
     pool_puzzle_version: int = 6
     company_revenue_puzzle_hash: bytes32 | None = None
+    cash_asset: bytes32 | None = None
+    cash_rewards: bytes32 | None = None
+
+    @property
+    def kernel_version(self):
+        return {6:1,7:2,8:4,9:9,10:10}[self.pool_puzzle_version]
 
     @property
     def statutes_config(self):
         base = super().statutes_config
+        if self.pool_puzzle_version in (8,9,10):
+            from solslot_puzzles.generation_available_cash import backing
+            from solslot_puzzles.generation_sols_tail import pool_token_tail_hash
+            from solslot_puzzles.generation_sols_reserve import reserve_inner
+            from chia.wallet.cat_wallet.cat_utils import CAT_MOD
+            from chia.wallet.trading.offer import OFFER_MOD_HASH
+            rules = self.permanent_rules
+            if (any(not isinstance(v,bytes32) or v == bytes32.zeros for v in
+                    (self.cash_asset,self.cash_rewards,self.company_revenue_puzzle_hash)) or
+                self.cash_asset in (rules.sols_tail_hash,rules.sgt_tail_hash) or
+                self.cat_mod_hash != CAT_MOD.get_tree_hash() or self.offer_mod_hash != OFFER_MOD_HASH or
+                rules.network_id != self.generation or rules.sols_tail_hash != pool_token_tail_hash(self.pool_launcher_id) or
+                rules.protocol_treasury_puzzle_hash != backing(self.generation,self.pool_launcher_id,self.cash_asset).get_tree_hash() or
+                self.reserve_puzzle_hash != reserve_inner(generation=self.generation,registry_id=self.registry_id,
+                    pool_id=self.pool_launcher_id,component_id=self.component_id,pool_kernel_version=self.pool_puzzle_version if self.pool_puzzle_version in (9,10) else 4).get_tree_hash() or
+                self.cash_rewards == self.sgt_rewards_puzzle_hash or
+                len(set((rules.protocol_treasury_puzzle_hash,self.company_revenue_puzzle_hash,self.cash_rewards))) != 3):
+                raise ValueError('invalid available-cash generation custody or actual SOLS identity')
+            return Program.to([*base.as_iter(), self.company_revenue_puzzle_hash, self.cash_asset, self.cash_rewards])
+        if self.cash_asset is not None or self.cash_rewards is not None:
+            raise ValueError('legacy pool cannot carry cash generation bindings')
         if self.pool_puzzle_version == 6:
             if self.company_revenue_puzzle_hash is not None:
                 raise ValueError('historical pool cannot claim separate company revenue')
@@ -51,7 +78,7 @@ class GenerationPoolConfig(PoolV4Config):
 
     @property
     def market_config(self) -> Program:
-        if self.pool_puzzle_version not in (6, 7):
+        if self.pool_puzzle_version not in (6, 7, 8, 9, 10):
             raise ValueError('generation pool requires its permanent generation kernel')
         if any(v == bytes32.zeros for v in (self.generation, self.registry_id,
                                            self.component_id, self.module_hash)):
@@ -78,6 +105,8 @@ class GenerationPool:
     version: int = 1
     compatibility: int = 1
     company_revenue_puzzle_hash: bytes32 | None = None
+    cash_asset: bytes32 | None = None
+    cash_rewards: bytes32 | None = None
 
     @property
     def launcher_id(self):
@@ -95,15 +124,28 @@ class GenerationPool:
             raise ValueError('pool permanent configuration cannot contain mutable policy fields')
         values = {f.name: getattr(self.permanent, f.name) for f in fields(PoolV4Config)
                   if f.name != 'pool_puzzle_version'}
+        from solslot_puzzles.generation_sols_reserve import reserve_inner
+        cash_version=8
+        if self.cash_asset is not None and self.permanent.reserve_puzzle_hash == reserve_inner(
+                generation=self.generation,registry_id=self.registry_id,pool_id=self.launcher_id,
+                component_id=self.component_id,pool_kernel_version=9).get_tree_hash():
+            cash_version=9
+        if self.cash_asset is not None and self.permanent.reserve_puzzle_hash == reserve_inner(
+                generation=self.generation, registry_id=self.registry_id,pool_id=self.launcher_id,
+                component_id=self.component_id,pool_kernel_version=10).get_tree_hash():
+            from solslot_puzzles.generation_vault import vault_module
+            if self.permanent.vault_v2_mod_hash != vault_module('mainnet').get_tree_hash():
+                raise ValueError('Mainnet-domain selected pool requires its native vault')
+            cash_version=10
         return GenerationPoolConfig(**values, generation=self.generation, registry_id=self.registry_id,
             component_id=self.component_id, module_hash=self.logic_hash(),
             version=self.version, compatibility=self.compatibility,
-            pool_puzzle_version=7 if self.company_revenue_puzzle_hash is not None else 6,
-            company_revenue_puzzle_hash=self.company_revenue_puzzle_hash)
+            pool_puzzle_version=cash_version if self.cash_asset is not None or self.cash_rewards is not None else 7 if self.company_revenue_puzzle_hash is not None else 6,
+            company_revenue_puzzle_hash=self.company_revenue_puzzle_hash,cash_asset=self.cash_asset,cash_rewards=self.cash_rewards)
 
     def component(self):
         return Component(self.component_id, self.launcher_id,
-            load_puzzle('generation_pool_v2.clsp' if self.company_revenue_puzzle_hash is not None else 'generation_pool_v1.clsp').get_tree_hash(),
+            pool_v4_inner_mod(self.config().pool_puzzle_version).get_tree_hash(),
             self.logic_hash(), self.version, self.compatibility)
 
     def state(self):
@@ -134,6 +176,40 @@ class GenerationPool:
         return replace(self, economics=economics)
 
 
+def verify_cash_generation_authorities(pool, *, registry, statutes, sgt, admitted_asset):
+    """Only call with independently anchored registry, statutes, SGT issuance and asset.
+
+    Verify every cash destination and the SOLS rewards custody without deriving the
+    intended recipient from the pool being checked. A hash alone is not an anchor.
+    The existing V1/V2 launchers cannot acquire these new capabilities.
+    """
+    from solslot_puzzles.generation_rewards import RewardCustody
+    from solslot_puzzles.generation_revenue import CompanyRevenue
+    from solslot_puzzles.generation_available_cash import backing
+    from solslot_puzzles.generation_sols_tail import pool_token_tail_hash
+    if (pool.cash_asset != admitted_asset or not isinstance(admitted_asset, bytes32)
+            or pool.generation != registry.generation or pool.generation != statutes.generation
+            or pool.generation != sgt.generation or pool.registry_id != registry.launcher_id
+            or pool.governance_id != registry.governance_id or pool.governance_id != sgt.governance_launcher_id
+            or statutes.pool_id != pool.launcher_id or statutes.registry_id != pool.registry_id
+            or statutes.governance_id != pool.governance_id
+            or pool.component() not in registry.components or statutes.component() not in registry.components
+            or statutes.permanent_rules != pool.permanent.permanent_rules
+            or statutes.permanent_rules.sgt_tail_hash != sgt.tail_hash
+            or statutes.permanent_rules.sols_tail_hash != pool_token_tail_hash(pool.launcher_id)
+            or pool.permanent.statutes_singleton_struct != singleton_struct(statutes.launcher_id)
+            or pool.permanent.statutes_inner_mod_hash != statutes.component().kernel_hash
+            or pool.permanent.sgt_rewards_puzzle_hash != RewardCustody(sgt, statutes.launcher_id,
+                statutes.permanent_rules.sols_tail_hash).inner().get_tree_hash()
+            or pool.cash_rewards != RewardCustody(sgt, statutes.launcher_id, admitted_asset).inner().get_tree_hash()
+            or pool.company_revenue_puzzle_hash != CompanyRevenue(pool.generation,registry.administrator_id).inner().get_tree_hash()
+            or statutes.permanent_rules.protocol_treasury_puzzle_hash != backing(pool.generation,pool.launcher_id,admitted_asset).get_tree_hash()):
+        raise ValueError('available-cash pool and its destinations differ from the trusted generation authorities')
+    # Also validate the immutable SOLS reserve, actual market modules and version.
+    pool.config().statutes_config
+    return pool
+
+
 def generation_pool_inner(config: GenerationPoolConfig, economics: SolsPoolStateV4) -> Program:
     if not isinstance(config, GenerationPoolConfig):
         raise ValueError('generation pool inner requires exact reviewed bindings')
@@ -141,8 +217,8 @@ def generation_pool_inner(config: GenerationPoolConfig, economics: SolsPoolState
     base = PoolV4Config(**{f.name: getattr(config, f.name) for f in fields(PoolV4Config)
                           if f.name != 'pool_puzzle_version'})
     state = GenerationPool(config.generation, config.registry_id, config.component_id,
-        base, economics, config.module_hash, config.version, config.compatibility, config.company_revenue_puzzle_hash).state()
-    module = load_puzzle('generation_pool_v2.clsp' if config.pool_puzzle_version == 7 else 'generation_pool_v1.clsp')
+        base, economics, config.module_hash, config.version, config.compatibility, config.company_revenue_puzzle_hash, config.cash_asset, config.cash_rewards).state()
+    module = pool_v4_inner_mod(config.pool_puzzle_version)
     return module.curry(module.get_tree_hash(), config.generation, singleton_struct(config.registry_id),
         config.component_id, config.module_hash, config.version, config.compatibility, state)
 
@@ -153,7 +229,7 @@ def generation_pool_solution(config: PoolV4Config, solution: Program, statutes_i
     Older swap solutions remain byte-for-byte unchanged. Unsupported policies
     fail before review instead of guessing an extension's behavior.
     """
-    if config.pool_puzzle_version not in (6, 7):
+    if config.pool_puzzle_version not in (6, 7, 8, 9, 10):
         return solution
     if not isinstance(config, GenerationPoolConfig):
         raise ValueError('generation pool solution requires exact reviewed bindings')
@@ -174,10 +250,10 @@ def decode_pool_state(state: Program, **common) -> GenerationPool:
     if mine != singleton_struct(launcher):
         raise ValueError('pool state changes its permanent authority identity')
     entries = list(statutes.as_iter())
-    if len(entries) not in (9, 10) or Program.to(entries) != statutes:
+    if len(entries) not in (9, 10, 12) or Program.to(entries) != statutes:
         raise ValueError('pool statutes bindings must be canonical')
     mod, statute_struct, gov_struct, sgt, supply, sols, zk, treasury, network = entries[:9]
-    revenue = bytes32(entries[9].as_atom()) if len(entries) == 10 else None
+    revenue = bytes32(entries[9].as_atom()) if len(entries) >= 10 else None
     if gov_struct != singleton_struct(governance):
         raise ValueError('pool state binds another governance authority')
     cat, offer, p2_vault, vault, p2_pool, deed_launcher, reserve_puzzle, rewards = exact_list(market, 8)
@@ -189,7 +265,9 @@ def decode_pool_state(state: Program, **common) -> GenerationPool:
         *(bytes32(v.as_atom()) for v in (cat, offer, p2_vault, vault, p2_pool, deed_launcher, reserve_puzzle, rewards)))
     economics = SolsPoolStateV4(bytes32(root.as_atom()), SolsEconomicState(bool(uint(bootstrap)),
         *(uint(v) for v in (nav, assets, liabilities, count, total, reserve))), uint(sequence))
-    result = GenerationPool(**common, permanent=permanent, economics=economics, company_revenue_puzzle_hash=revenue)
+    result = GenerationPool(**common, permanent=permanent, economics=economics, company_revenue_puzzle_hash=revenue,
+        cash_asset=bytes32(entries[10].as_atom()) if len(entries)==12 else None,
+        cash_rewards=bytes32(entries[11].as_atom()) if len(entries)==12 else None)
     if result.state() != state:
         raise ValueError('pool state is not reproduced canonically')
     return result
@@ -203,7 +281,8 @@ def replay_pool_swap(pool: GenerationPool, direction: int, params: Program) -> G
     """
     from solslot_puzzles.generation_registry_reader import exact_list, uint
     from solslot_puzzles.sols_economics_v3 import SolsEconomicState
-    values = exact_list(params, 41 if direction == 3 else 39 if direction == 1 else 33 if direction == 2 else 0)
+    length={1:39,2:33,3:41}[direction]
+    values = exact_list(params, length+int(pool.config().pool_puzzle_version in (9,10)))
     if direction == 3: direction = 1
     old = pool.economics.economics
     if direction == 1:

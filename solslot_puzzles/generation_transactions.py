@@ -22,7 +22,7 @@ from solslot_puzzles.generation_governance import Governance
 from solslot_puzzles.generation_mint import GenerationMint,TestMintEdition
 from solslot_puzzles.generation_parameters import GenerationParameters
 from solslot_puzzles.generation_pool import GenerationPool
-from solslot_puzzles.generation_registry import Component, Registry, UpgradePlan, inner_solution, singleton_struct
+from solslot_puzzles.generation_registry import Registry, UpgradePlan, inner_solution, singleton_struct
 
 MAX_NATIVE_COST = 11_000_000_000
 
@@ -225,11 +225,7 @@ def ratify_upgrade(governance: Governance, gov_tip: SingletonTip, registry: Regi
 
 
 def _component(state):
-    if isinstance(state, Governance):
-        from solslot_puzzles import load_puzzle
-        return Component(state.component_id, state.sgt.governance_launcher_id,
-            load_puzzle('generation_governance_v1.clsp').get_tree_hash(), state.module_hash, state.version, state.compatibility)
-    if isinstance(state, (GenerationMint, GenerationParameters, GenerationPool)):
+    if isinstance(state, (Governance, GenerationMint, GenerationParameters, GenerationPool)):
         return state.component()
     raise ValueError('component requires its supported economic boundary builder')
 
@@ -320,7 +316,8 @@ def reopen_operations(registry: Registry, tip: SingletonTip, ticket: Coin):
 
 def mint_collection(governance:Governance,gov_tip:SingletonTip,registry:Registry,reg_tip:SingletonTip,
                     mint:GenerationMint,mint_tip:SingletonTip,proposal:bytes32,edition:TestMintEdition,
-                    funding_spends:tuple[CoinSpend,...],*,policy:Program|None=None):
+                    funding_spends:tuple[CoinSpend,...],*,policy:Program|None=None, valuation=None, statutes_tip:SingletonTip|None=None,
+                    statutes_policy:Program|None=None):
     """Assemble the exact approved edition and retained one-mojo funding inputs.
 
     Funding parents are already sealed into the edition. This function cannot
@@ -353,9 +350,25 @@ def mint_collection(governance:Governance,gov_tip:SingletonTip,registry:Registry
     execute=gov_tip.spend(inner_solution('EXECUTE',gov_tip.coin,[proposal,bill,
         governance.approved.proof(key),mint_tip.inner.get_tree_hash(),reg_tip.inner.get_tree_hash()]))
     permission=reg_tip.spend(inner_solution('AUTHORIZE_NEW',reg_tip.coin,[2,gov_tip.coin.puzzle_hash,key,bill]))
-    issuance=mint_tip.spend(mint.mint_solution(edition,gov_tip.inner.get_tree_hash(),policy=policy))
-    operation=NativeOperation(registry.generation,'MINT_COLLECTION',(execute,permission,issuance,*funding),
+    valuation_spends = ()
+    valuation_tips = ()
+    if valuation is not None:
+        statutes = valuation.statutes
+        if statutes_tip is None or statutes.component() not in registry.components:
+            raise ValueError('valuation requires its registered, current singleton')
+        _tip(statutes_tip, statutes.launcher_id, statutes.inner())
+        from solslot_puzzles import load_puzzle
+        read_policy = statutes_policy if statutes_policy is not None else load_puzzle('generation_statutes_logic_v1.clsp')
+        if read_policy.get_tree_hash() != statutes.logic_hash():
+            raise ValueError('the chosen policy differs from the registered statutes policy')
+        read = statutes_tip.spend(Program.to([b'READ', [read_policy, b'VERSION']]))
+        valuation_spends = (read,)
+        valuation_tips = (statutes_tip.advanced(read, statutes.inner()),)
+    elif statutes_tip is not None or statutes_policy is not None:
+        raise ValueError('unexpected valuation tip without a signed valuation')
+    issuance=mint_tip.spend(mint.mint_solution(edition,gov_tip.inner.get_tree_hash(),policy=policy,valuation=valuation))
+    operation=NativeOperation(registry.generation,'MINT_COLLECTION',(execute,permission,issuance,*valuation_spends,*funding),
         (gov_tip.advanced(execute,approved.inner()),reg_tip.advanced(permission,registry.inner()),
-         mint_tip.advanced(issuance,after.inner())),tuple(item.coin for item in inventories))
+         mint_tip.advanced(issuance,after.inner()),*valuation_tips),tuple(item.coin for item in inventories))
     operation.bundle()
     return operation,approved,after,inventories

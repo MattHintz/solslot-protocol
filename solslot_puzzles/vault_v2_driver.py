@@ -139,22 +139,22 @@ def sols_swap_authorization_hash(
 
 
 def eip712_typed_data_for_sols_swap(
-    operation_hash: bytes32, vault_coin_id: bytes32, **intent: object,
+    operation_hash: bytes32, vault_coin_id: bytes32, *, network: str = "testnet11", **intent: object,
 ) -> dict:
     return eip712_typed_data_for_vault_spend(
         bytes([SPEND_AUTHORIZE_SOLS_SWAP]),
         sols_swap_authorization_hash(operation_hash, vault_coin_id, **intent),
-        vault_coin_id,
+        vault_coin_id, network=network,
     )
 
 
 def signing_digest_for_sols_swap(
-    operation_hash: bytes32, vault_coin_id: bytes32, **intent: object,
+    operation_hash: bytes32, vault_coin_id: bytes32, *, network: str = "testnet11", **intent: object,
 ) -> bytes32:
     return bytes32(signing_message_for_vault_spend(
         bytes([SPEND_AUTHORIZE_SOLS_SWAP]),
         sols_swap_authorization_hash(operation_hash, vault_coin_id, **intent),
-        vault_coin_id,
+        vault_coin_id, network=network,
     ))
 
 
@@ -589,6 +589,7 @@ def build_vault_sols_swap_spend(
     p2_vault_coin_id: bytes32 | None = None,
     smart_deed_inner_puzzle_hash: bytes32 | None = None,
     generation_vault: bool = False,
+    network: str = "testnet11",
 ) -> CoinSpend:
     if identity_attest_root == DEFAULT_IDENTITY_ATTEST_ROOT:
         raise ValueError("vault must have a zkPassport attestation")
@@ -599,11 +600,9 @@ def build_vault_sols_swap_spend(
         raise ValueError("zkPassport bridge policy must be pinned")
     if type(generation_vault) is not bool:
         raise ValueError('vault generation selection must be boolean')
-    constructor = puzzle_for_vault_v2_inner
-    if generation_vault:
-        from solslot_puzzles.generation_vault import vault_inner
-        constructor = vault_inner
-    inner = constructor(
+    if not generation_vault and network != "testnet11":
+        raise ValueError("legacy vault signing uses the Ethereum Sepolia domain")
+    arguments = dict(
         vault_launcher_id=vault_launcher_id,
         owner_pubkey=owner_pubkey,
         auth_type=auth_type,
@@ -612,6 +611,11 @@ def build_vault_sols_swap_spend(
         identity_attest_root=identity_attest_root,
         zkpassport_bridge_policy_hash=zkpassport_bridge_policy_hash,
     )
+    if generation_vault:
+        from solslot_puzzles.generation_vault import vault_inner
+        inner = vault_inner(network=network, **arguments)
+    else:
+        inner = puzzle_for_vault_v2_inner(**arguments)
     full = puzzle_for_singleton(vault_launcher_id, inner)
     if vault_coin.puzzle_hash != full.get_tree_hash():
         raise ValueError("vault coin does not match the reviewed vault")

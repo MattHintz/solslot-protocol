@@ -32,7 +32,7 @@ def puzzle_for_vault_sols_inner(
 ) -> Program:
     if vault_launcher_id == bytes32.zeros:
         raise ValueError("vault_launcher_id must be non-zero")
-    if config.pool_puzzle_version in (6, 7):
+    if config.pool_puzzle_version in (6, 7, 8, 10):
         from solslot_puzzles.generation_pool import GenerationPoolConfig
         from solslot_puzzles.generation_registry import singleton_struct
         if not isinstance(config, GenerationPoolConfig):
@@ -109,7 +109,7 @@ def vault_sols_inner_solution_for_swap(
             state.state_version,
         ]
     )
-    if config is not None and config.pool_puzzle_version in (6, 7):
+    if config is not None and config.pool_puzzle_version in (6, 7, 8, 10):
         from solslot_puzzles.generation_pool import GenerationPoolConfig
         if not isinstance(config, GenerationPoolConfig):
             raise ValueError('generation Sols spend requires exact pool policy evidence')

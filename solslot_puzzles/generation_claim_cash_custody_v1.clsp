@@ -1,0 +1,23 @@
+; Fresh generation, asset-specific reserve cash. A spend disburses only to
+; Chia's settlement puzzle. All change stays under the same CAT custody.
+; Only the exact co-spent pool singleton can authorize a release. No key.
+(mod (SELF GEN POOL ASSET id amount pool-inner pool-id gross)
+  (include condition_codes.clib)
+  (include utils.clib)
+  (include utility_macros.clib)
+  (defconstant CAT 0x37bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7a)
+  (defconstant OFFER 0xcfbfdeed5c4ca2de3d0bf520b9cb4bb7743a359bd2e6a188d19ce7dffc21d3e7)
+  (defun go (gen pool asset id amount pool-inner pool-id gross own)
+    (assert (is-size-b32 id) (is-size-b32 pool-inner) (is-size-b32 pool-id)
+      (is-uint64 amount) (is-uint64 gross) (> gross 0) (gte amount gross)
+      (merge-lists (list
+        (list ASSERT_MY_COIN_ID id) (list ASSERT_MY_AMOUNT amount)
+        (list ASSERT_MY_PUZZLEHASH (curry_hashes CAT (sha256 1 CAT) (sha256 1 asset) own))
+        (list ASSERT_CONCURRENT_SPEND pool-id)
+        (list ASSERT_PUZZLE_ANNOUNCEMENT (sha256 (calculate_full_puzzle_hash pool pool-inner)
+          (sha256tree (list "SOLSLOT_CASH_RELEASE_V1" gen pool-id id asset gross))))
+        (list CREATE_COIN OFFER gross (list OFFER))
+        (list CREATE_COIN_ANNOUNCEMENT (sha256tree (list "SOLSLOT_CASH_SPENT_V1" pool-id id asset gross))))
+        (if (> amount gross) (list (list CREATE_COIN own (- amount gross) (list own))) ()))))
+  (go GEN POOL ASSET id amount pool-inner pool-id gross
+    (curry_hashes SELF (sha256 1 SELF) (sha256 1 GEN) (sha256tree POOL) (sha256 1 ASSET))))

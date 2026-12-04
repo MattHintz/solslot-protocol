@@ -6,6 +6,7 @@ The native kernel independently derives every inventory output and consumes a
 single-use collection receipt. Existing delivery/identity puzzles stay intact.
 """
 from dataclasses import dataclass, replace
+from typing import ClassVar
 
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
@@ -19,6 +20,8 @@ from chia_rs.sized_ints import uint64
 
 from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_governance import ProposalSet
+from solslot_puzzles.generation_statutes import GenerationStatutes, canonical_records
+from solslot_puzzles.protocol_statutes_v1 import CollectionStatute, keyed_root
 from solslot_puzzles.generation_registry import Component, singleton_struct
 from solslot_puzzles.mint_publish_driver import make_smart_deed_inner
 from solslot_puzzles.payment_artifacts_v3 import technology_fee_minor
@@ -53,6 +56,9 @@ class MintRow:
 @dataclass(frozen=True)
 class TestMintEdition:
     __test__ = False
+    purpose: ClassVar[bytes] = b'TEST_ONLY'
+    edition_domain: ClassVar[bytes] = b'SOLSLOT_TEST_EDITION_V1'
+    bill_tag: ClassVar[bytes] = b'MINT_TEST_ONLY'
     generation: bytes32
     collection: bytes32
     metadata_root: bytes32
@@ -78,14 +84,48 @@ class TestMintEdition:
                 or sum(r.share_ppm for r in self.rows)!=1_000_000):
             raise ValueError('unique launcher parents and exactly 100% allocation are required')
         positive(sum(r.base_usd_minor for r in self.rows),'total purchase amount')
-        return [b'TEST_ONLY',self.generation,self.collection,self.metadata_root,self.preview_hash,
+        return [self.purpose,self.generation,self.collection,self.metadata_root,self.preview_hash,
             self.property_id,self.pricing_round,self.technology_fee_bps,self.asset_class,self.jurisdiction,
             [row.program() for row in self.rows]]
 
     @property
-    def commitment(self):return Program.to([b'SOLSLOT_TEST_EDITION_V1',self.program()]).get_tree_hash()
+    def commitment(self):return Program.to([self.edition_domain,self.program()]).get_tree_hash()
 
-    def bill(self):return Program.to([b'MINT_TEST_ONLY',self.collection,self.commitment,len(self.rows)])
+    def bill(self):return Program.to([self.bill_tag,self.collection,self.commitment,len(self.rows)])
+
+
+@dataclass(frozen=True)
+class MainnetMintEdition(TestMintEdition):
+    purpose: ClassVar[bytes] = b'MAINNET'
+    edition_domain: ClassVar[bytes] = b'SOLSLOT_MAINNET_EDITION_V1'
+    bill_tag: ClassVar[bytes] = b'MINT_MAINNET_EDITION'
+    valuation: CollectionStatute
+
+    def program(self):
+        self.valuation.validate()
+        if self.valuation.collection_id != self.collection or self.valuation.status != 1:
+            raise ValueError('mint requires the active valuation for its exact collection')
+        return [*super().program(), self.valuation.as_program_value()]
+
+
+@dataclass(frozen=True)
+class MintValuationWitness:
+    statutes: GenerationStatutes
+    collections: tuple[CollectionStatute, ...]
+
+    def program(self, mint, edition):
+        statutes = self.statutes
+        records = canonical_records('COLLECTION', self.collections)
+        if (mint.primary_batch_bindings is None or statutes.generation != mint.generation
+                or statutes.registry_id != mint.registry_id or statutes.governance_id != mint.governance_id
+                or statutes.pool_id != mint.pool_id
+                or mint.primary_batch_bindings.at('rrrrf') != singleton_struct(statutes.launcher_id)):
+            raise ValueError('issuance requires its own registered collection authority')
+        if (keyed_root(records) != statutes.collections_root or edition.valuation not in records
+                or edition.valuation.valid_until - edition.valuation.valid_after > statutes.economic_parameters().nav_validity_seconds):
+            raise ValueError('signed collection valuation differs from the current statutes or lifetime')
+        return [statutes.component_id, statutes.logic_hash(), statutes.version, statutes.compatibility,
+                statutes.state(), [r.as_program_value() for r in records]]
 
 
 @dataclass(frozen=True)
@@ -131,8 +171,11 @@ class GenerationMint:
 
     def logic_hash(self):return self.module_hash or load_puzzle('generation_mint_logic_v1.clsp').get_tree_hash()
 
+    def kernel(self):
+        return load_puzzle('generation_mint_mainnet_v1.clsp' if self.inventory_version == 6 else 'generation_mint_v1.clsp')
+
     def component(self):
-        return Component(self.component_id,self.launcher_id,load_puzzle('generation_mint_v1.clsp').get_tree_hash(),
+        return Component(self.component_id,self.launcher_id,self.kernel().get_tree_hash(),
                          self.logic_hash(),self.version,self.compatibility)
 
     def bindings(self):
@@ -144,16 +187,19 @@ class GenerationMint:
             [load_puzzle('singleton_launcher_with_did.clsp').get_tree_hash(), inventory.get_tree_hash(),
              reserved.get_tree_hash(), load_puzzle('smart_deed_inner_v2.clsp').get_tree_hash(),
              load_puzzle('p2_pool_v2.clsp').get_tree_hash(), load_puzzle('p2_vault.clsp').get_tree_hash(),
-             CAT_MOD.get_tree_hash(), OFFER_MOD_HASH],self.primary_batch_bindings or Program.to([])]
+             CAT_MOD.get_tree_hash(), OFFER_MOD_HASH],self.primary_batch_bindings or Program.to([]),
+            *([load_puzzle('generation_statutes_v1.clsp').get_tree_hash()] if self.inventory_version == 6 else [])]
 
     def state(self):return Program.to([self.bindings(),self.issued.root,self.issued_count])
 
     def inner(self):
-        mod=load_puzzle('generation_mint_v1.clsp')
+        mod=self.kernel()
         return mod.curry(mod.get_tree_hash(),self.generation,singleton_struct(self.registry_id),self.component_id,
             self.logic_hash(),self.version,self.compatibility,self.state())
 
     def minted(self,edition: TestMintEdition):
+        if type(edition) is not (MainnetMintEdition if self.inventory_version == 6 else TestMintEdition):
+            raise ValueError('edition domain differs from the immutable issuance authority')
         edition.program()
         if edition.generation!=self.generation:raise ValueError('edition belongs to another generation')
         if edition.collection in self.issued.keys:raise ValueError('collection inventory already minted')
@@ -188,7 +234,7 @@ class GenerationMint:
                 p2_pool_mod_hash=pool_mod_hash,
                 p2_vault_mod_hash=vault_mod_hash)
             fee=technology_fee_minor(row.base_usd_minor,edition.technology_fee_bps)
-            terms=PrimaryMintTermsV3(network='testnet11',smart_deed_inner_hash=deed.get_tree_hash(),
+            terms=PrimaryMintTermsV3(network='mainnet' if self.inventory_version == 6 else 'testnet11',smart_deed_inner_hash=deed.get_tree_hash(),
                 deed_launcher_id=coin.name(),deed_launcher_puzzle_hash=launcher_hash,
                 collection_id=edition.collection,metadata_root=edition.metadata_root,metadata_anchor_id=edition_hash,
                 share_ppm=row.share_ppm,base_amount_minor=row.base_usd_minor,technology_fee_bps=edition.technology_fee_bps,
@@ -200,13 +246,18 @@ class GenerationMint:
             full=SINGLETON_MOD.curry(structure,inner)
             full_hash=full.get_tree_hash()
             solution=Program.to([mint_inner_hash,full_hash,1,
-                [b'TEST_ONLY',self.generation,edition.collection,edition_hash]])
+                [edition.purpose,self.generation,edition.collection,edition_hash]])
             output.append(MintedInventory(make_spend(coin,launcher,solution),
                 Coin(coin.name(),full_hash,uint64(1)),terms,inner,deed))
         return tuple(output)
 
-    def mint_solution(self,edition: TestMintEdition,governance_inner_hash: bytes32, *, policy: Program | None = None) -> Program:
+    def mint_solution(self,edition: TestMintEdition,governance_inner_hash: bytes32, *, policy: Program | None = None, valuation: MintValuationWitness | None = None) -> Program:
         self.minted(edition)
         policy=policy if policy is not None else load_puzzle('generation_mint_logic_v1.clsp')
         if not isinstance(policy,Program) or policy.get_tree_hash()!=self.logic_hash():raise ValueError('load the active reviewed mint policy')
-        return Program.to([b'MINT',[governance_inner_hash,edition.program(),self.issued.proof(edition.collection),policy]])
+        if (self.inventory_version == 6) != (valuation is not None):
+            raise ValueError('the immutable issuance authority and valuation evidence must agree')
+        args = [governance_inner_hash, edition.program(), self.issued.proof(edition.collection), policy]
+        if valuation is not None:
+            args.append(valuation.program(self, edition))
+        return Program.to([b'MINT', args])

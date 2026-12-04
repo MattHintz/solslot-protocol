@@ -63,15 +63,17 @@ def reconstruct_governance_successor(spend: CoinSpend, expected: Governance) -> 
     after = expected
     issued = expires = None
     if tag == b'OPEN':
-        _, raw_issued, raw_expires, _, _, raw_root, sequence, bill, sponsors = exact_list(args, 9)
+        fields = exact_list(args, 9 if expected.kernel_revision == 1 else 10)
+        _, raw_issued, raw_expires, _, _, raw_root, sequence, bill, sponsors = fields[:9]
+        duration = expected.proposal_duration(uint(fields[9]) if len(fields) == 10 else None)
         root_hash, eligible, total = exact_list(raw_root, 3)
         root = SumNode(bytes32(root_hash.as_atom()), uint(eligible), uint(total))
         quorum(root.eligible)
-        proposal = Program.to([b'HOLDER_PROPOSAL_V1', expected.sgt.generation, expected.nonce,
-                               bill, root.program()]).get_tree_hash()
+        proposal = expected.proposal_commitment(bill, root, duration)
         clock = Coin(spend.coin.name(), expected.clock_puzzle(proposal).get_tree_hash(), uint64(0))
         after = replace(expected, nonce=expected.nonce + 1,
-            active=OpenProposal(proposal, bill, root, uint(sequence), ballot_weight(sponsors), clock.name()),
+            active=OpenProposal(proposal, bill, root, uint(sequence), ballot_weight(sponsors), clock.name(),
+                                voting_seconds=duration),
             upgrade_reserved=expected.upgrade_reserved or bill.first().as_atom() == b'UPGRADE')
         issued, expires = uint(raw_issued), uint(raw_expires)
     elif tag == b'ANCHOR':
@@ -83,7 +85,8 @@ def reconstruct_governance_successor(spend: CoinSpend, expected: Governance) -> 
         exact_list(args, 2)
         after = expected.finalized()
     elif tag == b'EXECUTE':
-        proposal, bill, _, _, _ = exact_list(args, 5)
+        values=list(args.as_iter());bill=values[1]
+        proposal,*_=exact_list(args,6 if expected.reserve_status and bill.first().as_atom()==b'FUND_REDEMPTION' else 5)
         after = expected.executed(bytes32(proposal.as_atom()), bill)
     elif tag == b'UPGRADE':
         _, _, logic, version, compatibility = exact_list(args, 5)
@@ -91,6 +94,8 @@ def reconstruct_governance_successor(spend: CoinSpend, expected: Governance) -> 
                         compatibility=uint(compatibility))
     elif tag in (b'READ', b'ACTIVATION_CLEARANCE'):
         exact_list(args, 2)
+    elif tag == b'UNFUNDED_FOR_RESERVE_SALE' and expected.reserve_status:
+        exact_list(args,4)
     elif tag == b'UNLOCK':
         rows = list(args.as_iter())
         if not 0 < len(rows) <= 256 or Program.to(rows) != args:

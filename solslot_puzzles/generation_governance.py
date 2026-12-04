@@ -10,13 +10,30 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
 from solslot_puzzles import load_puzzle
-from solslot_puzzles.generation_registry import singleton_struct
+from solslot_puzzles.generation_registry import Component, singleton_struct
 from solslot_puzzles.generation_sgt import SGTBindings
 from solslot_puzzles.holdings import HoldingsTree, HoldingKind, SumNode, quorum
 
 ADMIN_APPROVAL_SECONDS = 86_400
 VOTING_SECONDS = 3_600
+DEFAULT_MAINNET_VOTING_SECONDS = 72 * 60 * 60
+MAX_VOTING_SECONDS = 30 * 24 * 60 * 60
+MAX_UINT64 = (1 << 64) - 1
 MINIMUM_SPONSORSHIP = 10_000
+GOVERNANCE_KERNELS = {
+    1: "generation_governance_v1.clsp",
+    2: "mainnet_governance_v2.clsp",
+    3: "mainnet_governance_v3.clsp",
+    4: "mainnet_governance_reserve_status_candidate.clsp",
+}
+
+
+def governance_kernel_revision(kernel_hash: bytes32) -> int:
+    """Identify a known governance kernel from the pinned registry."""
+    for revision, filename in GOVERNANCE_KERNELS.items():
+        if load_puzzle(filename).get_tree_hash() == kernel_hash:
+            return revision
+    raise ValueError("unrecognized governance kernel in the frozen registry")
 
 
 class ProposalSet:
@@ -59,10 +76,14 @@ class OpenProposal:
     yes_weight: int
     clock_id: bytes32
     opened_at: int = 0
+    voting_seconds: int | None = None
 
     def program(self) -> list:
-        return [self.proposal_id, self.bill, self.snapshot.program(), self.ledger_sequence,
-                self.yes_weight, self.clock_id, self.opened_at]
+        state = [self.proposal_id, self.bill, self.snapshot.program(), self.ledger_sequence,
+                 self.yes_weight, self.clock_id, self.opened_at]
+        if self.voting_seconds is not None:
+            state.append(self.voting_seconds)
+        return state
 
     @property
     def required_votes(self) -> int:
@@ -70,7 +91,10 @@ class OpenProposal:
 
     @property
     def voting_closes_at(self) -> int | None:
-        return self.opened_at + VOTING_SECONDS if self.opened_at else None
+        if not self.opened_at:
+            return None
+        duration = VOTING_SECONDS if self.voting_seconds is None else self.voting_seconds
+        return self.opened_at + duration
 
 
 @dataclass(frozen=True)
@@ -88,10 +112,20 @@ class Governance:
     closed: ProposalSet | None = None
     approved: ProposalSet | None = None
     upgrade_reserved: bool = False
+    kernel_revision: int = 1
 
     def __post_init__(self):
+        if type(self.kernel_revision) is not int or self.kernel_revision not in GOVERNANCE_KERNELS:
+            raise ValueError("unsupported governance kernel revision")
         if self.closed is None: object.__setattr__(self, "closed", ProposalSet())
         if self.approved is None: object.__setattr__(self, "approved", ProposalSet())
+
+    @property
+    def reserve_status(self):
+        return self.kernel_revision == 4
+
+    def funded_key(self, collection):
+        return Program.to([b'SOLSLOT_FUNDED_COLLECTION_V1', self.sgt.generation, collection]).get_tree_hash()
 
     def bindings(self) -> list:
         return [singleton_struct(self.sgt.governance_launcher_id), singleton_struct(self.admin_id),
@@ -104,20 +138,51 @@ class Governance:
                            self.closed.root, self.approved.root, int(self.upgrade_reserved)])
 
     def inner(self) -> Program:
-        mod = load_puzzle("generation_governance_v1.clsp")
+        mod = load_puzzle(self.kernel_filename)
         return mod.curry(mod.get_tree_hash(), self.sgt.generation, singleton_struct(self.registry_id),
                          self.component_id, self.module_hash, self.version, self.compatibility, self.state())
 
-    def proposal_id(self, bill: Program, tree: HoldingsTree) -> bytes32:
-        return Program.to([b"HOLDER_PROPOSAL_V1", self.sgt.generation, self.nonce, bill,
-                           tree.root.program()]).get_tree_hash()
+    @property
+    def kernel_filename(self) -> str:
+        return GOVERNANCE_KERNELS[self.kernel_revision]
+
+    def component(self) -> Component:
+        return Component(
+            self.component_id, self.sgt.governance_launcher_id,
+            load_puzzle(self.kernel_filename).get_tree_hash(), self.module_hash,
+            self.version, self.compatibility,
+        )
+
+    def proposal_duration(self, voting_seconds: int | None = None) -> int | None:
+        if self.kernel_revision == 1:
+            if voting_seconds is not None:
+                raise ValueError("this generation has a fixed one-hour voting period")
+            return None
+        if voting_seconds is None:
+            return DEFAULT_MAINNET_VOTING_SECONDS
+        if isinstance(voting_seconds, bool) or not isinstance(voting_seconds, int):
+            raise ValueError("voting seconds must be an integer")
+        if not DEFAULT_MAINNET_VOTING_SECONDS <= voting_seconds <= MAX_VOTING_SECONDS:
+            raise ValueError("the voting period must be at least 72 hours and at most 30 days")
+        return voting_seconds
+
+    def proposal_commitment(self, bill: Program, root: SumNode, voting_seconds: int | None = None) -> bytes32:
+        duration = self.proposal_duration(voting_seconds)
+        if duration is None:
+            fields = [b"HOLDER_PROPOSAL_V1", self.sgt.generation, self.nonce, bill, root.program()]
+        else:
+            fields = [b"HOLDER_PROPOSAL_V2", self.sgt.generation, self.nonce, bill, root.program(), duration]
+        return Program.to(fields).get_tree_hash()
+
+    def proposal_id(self, bill: Program, tree: HoldingsTree, *, voting_seconds: int | None = None) -> bytes32:
+        return self.proposal_commitment(bill, tree.root, voting_seconds)
 
     def clock_puzzle(self, proposal: bytes32) -> Program:
         return load_puzzle("generation_vote_clock_v1.clsp").curry(
             self.sgt.generation, singleton_struct(self.sgt.governance_launcher_id), proposal)
 
     def opened(self, coin: Coin, bill: Program, tree: HoldingsTree, sequence: int,
-               sponsor_coin_ids: list[bytes32]) -> tuple[Governance, Coin]:
+               sponsor_coin_ids: list[bytes32], *, voting_seconds: int | None = None) -> tuple[Governance, Coin]:
         if self.active: raise ValueError("finish the open vote first")
         bill_kind = bill.first().as_atom()
         if bill_kind == b"UPGRADE" and self.upgrade_reserved:
@@ -126,15 +191,19 @@ class Governance:
         weight = sum(row[1][1] for row in witnesses)
         if weight < MINIMUM_SPONSORSHIP: raise ValueError("sponsorship requires 10,000 eligible SGT")
         quorum(tree.root.eligible)
-        proposal = self.proposal_id(bill, tree)
+        duration = self.proposal_duration(voting_seconds)
+        proposal = self.proposal_commitment(bill, tree.root, duration)
         clock = Coin(coin.name(), self.clock_puzzle(proposal).get_tree_hash(), uint64(0))
         return replace(self, nonce=self.nonce + 1,
-                       active=OpenProposal(proposal, bill, tree.root, sequence, weight, clock.name()),
+                       active=OpenProposal(proposal, bill, tree.root, sequence, weight, clock.name(),
+                                           voting_seconds=duration),
                        upgrade_reserved=self.upgrade_reserved or bill_kind == b"UPGRADE"), clock
 
     def anchored(self, birth_timestamp: int) -> Governance:
         if not self.active or self.active.opened_at or birth_timestamp <= 0:
             raise ValueError("proposal must be awaiting confirmed opening time")
+        if self.active.voting_seconds is not None and birth_timestamp + self.active.voting_seconds > MAX_UINT64:
+            raise ValueError("voting deadline exceeds the consensus timestamp range")
         return replace(self, active=replace(self.active, opened_at=birth_timestamp))
 
     def voted(self, weight: int) -> Governance:
@@ -157,7 +226,11 @@ class Governance:
                            not (self.active.bill.first().as_atom() == b"UPGRADE" and not passed))
 
     def executed(self, proposal: bytes32, bill: Program) -> Governance:
-        return replace(self, approved=self.approved.remove(self.action_key(proposal, bill)),
+        closed=self.closed
+        if self.reserve_status and bill.first().as_atom()==b'FUND_REDEMPTION':
+            marker=self.funded_key(bytes32(list(bill.as_iter())[2].as_atom()))
+            if marker not in closed.keys:closed=closed.add(marker)
+        return replace(self, closed=closed, approved=self.approved.remove(self.action_key(proposal, bill)),
                        upgrade_reserved=False if bill.first().as_atom() == b"UPGRADE" else self.upgrade_reserved)
 
 

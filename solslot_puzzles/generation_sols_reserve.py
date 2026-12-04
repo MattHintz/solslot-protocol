@@ -20,10 +20,10 @@ def reserve_inner(*, generation, registry_id, pool_id, component_id, pool_kernel
            (generation,registry_id,pool_id,component_id)):
         raise ValueError('reserve requires exact nonzero generation authority bindings')
     mod=load_puzzle('generation_sols_reserve_v1.clsp')
-    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2):
+    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2, 4, 9, 10):
         raise ValueError('reserve requires an exact supported pool kernel')
     return mod.curry(mod.get_tree_hash(),generation,singleton_struct(registry_id),singleton_struct(pool_id),
-        component_id,load_puzzle(f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(),CAT_MOD.get_tree_hash(),
+        component_id,load_puzzle('generation_pool_mainnet_reserve_sale_candidate.clsp' if pool_kernel_version==10 else 'generation_pool_reserve_sale_v5.clsp' if pool_kernel_version==9 else 'generation_pool_available_cash_v4.clsp' if pool_kernel_version==4 else f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(),CAT_MOD.get_tree_hash(),
         load_puzzle('generation_sols_tail_v1.clsp').get_tree_hash(),OFFER_MOD_HASH)
 
 
@@ -32,7 +32,7 @@ def reserve_solution(*, config, state, pool_coin, reserve_coin, pool_params, coi
         raise ValueError('constrained reserve requires the stable generation pool')
     inner=reserve_inner(generation=config.generation,registry_id=config.registry_id,
         pool_id=config.pool_launcher_id,component_id=config.component_id,
-        pool_kernel_version=2 if config.pool_puzzle_version == 7 else 1)
+        pool_kernel_version=config.pool_puzzle_version if config.pool_puzzle_version in (9,10) else 4 if config.pool_puzzle_version == 8 else 2 if config.pool_puzzle_version == 7 else 1)
     if inner.get_tree_hash()!=config.reserve_puzzle_hash:
         raise ValueError('reserve differs from the permanently bound pool destination')
     from dataclasses import fields
@@ -40,7 +40,7 @@ def reserve_solution(*, config, state, pool_coin, reserve_coin, pool_params, coi
     permanent=PoolV4Config(**{f.name:getattr(config,f.name) for f in fields(PoolV4Config)
                             if f.name!='pool_puzzle_version'})
     pool=GenerationPool(config.generation,config.registry_id,config.component_id,permanent,state,
-        config.module_hash,config.version,config.compatibility,config.company_revenue_puzzle_hash)
+        config.module_hash,config.version,config.compatibility,config.company_revenue_puzzle_hash,config.cash_asset,config.cash_rewards)
     full=construct_cat_puzzle(CAT_MOD,config.permanent_rules.sols_tail_hash,inner)
     selected=tuple(sorted(coins or (reserve_coin,),key=lambda c:bytes(c.name())))
     if (not 0<len(selected)<=64 or len({c.name() for c in selected})!=len(selected)
@@ -65,7 +65,7 @@ def merge_reserve(*, config, coins, lineages):
         raise ValueError('reserve merge requires its actual generation pool')
     inner=reserve_inner(generation=config.generation,registry_id=config.registry_id,
         pool_id=config.pool_launcher_id,component_id=config.component_id,
-        pool_kernel_version=2 if config.pool_puzzle_version == 7 else 1)
+        pool_kernel_version=config.pool_puzzle_version if config.pool_puzzle_version in (9,10) else 4 if config.pool_puzzle_version == 8 else 2 if config.pool_puzzle_version == 7 else 1)
     if inner.get_tree_hash()!=config.reserve_puzzle_hash:
         raise ValueError('reserve merge changes the permanent custody destination')
     full=construct_cat_puzzle(CAT_MOD,config.permanent_rules.sols_tail_hash,inner)

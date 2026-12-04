@@ -15,7 +15,7 @@ from chia_rs.sized_bytes import bytes32
 from chia_rs.sized_ints import uint64
 
 from solslot_puzzles import load_puzzle
-from solslot_puzzles.generation_mint import GenerationMint, TestMintEdition, MintRow
+from solslot_puzzles.generation_mint import GenerationMint, TestMintEdition, MainnetMintEdition, MintRow
 from solslot_puzzles.generation_parameters import GenerationParameters
 from solslot_puzzles.generation_statutes import GenerationStatutes, RECORDS
 from solslot_puzzles.generation_pool import GenerationPool, decode_pool_state, replay_pool_swap
@@ -51,18 +51,20 @@ def decode_initial_economic_inner(inner:Program, *, generation:bytes32, registry
             permanent_rules=PermanentRules(bytes32(permanent[0].as_atom()),uint(permanent[1]),
                 *(bytes32(v.as_atom()) for v in permanent[2:6])),
             values=tuple(uint(v) for v in exact_list(values,6)))
-    elif module==load_puzzle('generation_mint_v1.clsp'):
+    elif module in (load_puzzle('generation_mint_v1.clsp'), load_puzzle('generation_mint_mainnet_v1.clsp')):
         bindings,issued,count=exact_list(state,3)
-        mine,gov,pool,treasury,protocol,keys,provider,modules,primary=exact_list(bindings,9)
+        production = module == load_puzzle('generation_mint_mainnet_v1.clsp')
+        fields = exact_list(bindings, 10 if production else 9)
+        mine,gov,pool,treasury,protocol,keys,provider,modules,primary = fields[:9]
         _,pool_pair=pool.as_pair();pool_launcher=bytes32(pool_pair.first().as_atom())
         _, inventory, _, _, _, _, _, _ = exact_list(modules,8)
-        version = 5 if inventory.as_atom() == load_puzzle('generation_primary_inventory_v3.clsp').get_tree_hash() else 4
+        version = 6 if production else 5 if inventory.as_atom() == load_puzzle('generation_primary_inventory_v3.clsp').get_tree_hash() else 4
         result=GenerationMint(**common,inventory_version=version,pool_id=pool_launcher,treasury_puzzle_hash=bytes32(treasury.as_atom()),
             protocol_puzzle_hash=bytes32(protocol.as_atom()),
             validator_pubkeys=tuple(v.as_atom() for v in exact_list(keys,3)),provider_id=bytes32(provider.as_atom()),primary_batch_bindings=primary)
         # Reproduction below verifies all module pins, singleton structures,
         # empty issued-set root and counter, not just the descriptive fields.
-    elif module in (load_puzzle('generation_pool_v1.clsp'), load_puzzle('generation_pool_v2.clsp')):
+    elif module in (load_puzzle('generation_pool_v1.clsp'), load_puzzle('generation_pool_v2.clsp'),load_puzzle('generation_pool_available_cash_v4.clsp'),load_puzzle('generation_pool_reserve_sale_v5.clsp'),load_puzzle('generation_pool_mainnet_reserve_sale_candidate.clsp')):
         result=decode_pool_state(state, **common)
         e=result.economics.economics
         if (e.bootstrap_complete or e.inventory_nav_micro_usd or e.treasury_assets_micro_usd
@@ -74,6 +76,8 @@ def decode_initial_economic_inner(inner:Program, *, generation:bytes32, registry
     if result.inner()!=inner:raise ValueError('economic anchor cannot be reproduced exactly')
     expected=load_puzzle('generation_statutes_logic_v1.clsp' if isinstance(result,GenerationStatutes)
                          else 'generation_parameter_logic_v1.clsp' if isinstance(result,GenerationParameters)
+                         else 'generation_reserve_sale_policy_v1.clsp' if isinstance(result,GenerationPool) and result.config().pool_puzzle_version in (9,10)
+                         else 'generation_available_cash_policy_v1.clsp' if isinstance(result,GenerationPool) and result.cash_asset is not None
                          else 'generation_pool_logic_v1.clsp' if isinstance(result,GenerationPool)
                          else 'generation_mint_logic_v1.clsp').get_tree_hash()
     if result.logic_hash()!=expected:raise ValueError('initial economic policy differs from the reviewed source')
@@ -81,16 +85,24 @@ def decode_initial_economic_inner(inner:Program, *, generation:bytes32, registry
 
 
 def parse_test_edition(raw:Program) -> TestMintEdition:
-    purpose,gen,collection,metadata,preview,property_id,pricing,fee,asset,jurisdiction,rows=exact_list(raw,11)
-    if purpose.as_atom()!=b'TEST_ONLY':raise ValueError('mint evidence must be explicitly test-only')
+    return parse_edition(raw, mainnet=False)
+
+
+def parse_edition(raw: Program, *, mainnet: bool) -> TestMintEdition:
+    fields = exact_list(raw, 12 if mainnet else 11)
+    purpose,gen,collection,metadata,preview,property_id,pricing,fee,asset,jurisdiction,rows=fields[:11]
+    cls = MainnetMintEdition if mainnet else TestMintEdition
+    if purpose.as_atom() != cls.purpose:
+        raise ValueError('mint evidence belongs to a different issuance domain')
     entries=list(rows.as_iter())
     if not 0<len(entries)<=100 or Program.to(entries)!=rows:raise ValueError('mint rows exceed the canonical bound')
     parsed=[]
     for row in entries:
         parent,share,base,par=exact_list(row,4)
         parsed.append(MintRow(bytes32(parent.as_atom()),uint(share),uint(base),uint(par)))
-    edition=TestMintEdition(*(bytes32(v.as_atom()) for v in (gen,collection,metadata,preview,property_id,pricing)),
-        uint(fee),uint(asset),jurisdiction.as_atom(),tuple(parsed))
+    edition=cls(*(bytes32(v.as_atom()) for v in (gen,collection,metadata,preview,property_id,pricing)),
+        uint(fee),uint(asset),jurisdiction.as_atom(),tuple(parsed),
+        *([parse_statute_record("COLLECTION", fields[11])] if mainnet else []))
     if Program.to(edition.program())!=raw:raise ValueError('mint edition is noncanonical')
     return edition
 
@@ -151,8 +163,64 @@ def reconstruct_economic_successor(spend:CoinSpend, expected:EconomicComponent) 
     elif tag==b'REWARD_EVIDENCE' and isinstance(expected,GenerationStatutes):
         exact_list(values,2)
     elif tag==b'MINT' and isinstance(expected,GenerationMint):
-        _,raw,_,_=exact_list(values,4)
-        edition=parse_test_edition(raw);after=expected.minted(edition)
+        mainnet = expected.inventory_version == 6
+        fields = exact_list(values, 5 if mainnet else 4)
+        edition = parse_edition(fields[1], mainnet=mainnet)
+        after = expected.minted(edition)
+    elif tag in (b'STABLE_FOR_RESERVE_DEED',b'CLAIM_FUNDED_RESERVE',b'SOLS_FOR_AVAILABLE_CASH') and isinstance(expected,GenerationPool) and expected.cash_asset is not None:
+        from solslot_puzzles.sols_pool_v4 import PoolInventoryRecord,canonical_inventory,inventory_root
+        from solslot_puzzles.generation_available_cash import accounting
+        from solslot_puzzles.generation_reserve_claim import split
+        current=expected.economics; e=current.economics
+        def decode_rows(rows):
+            parsed=[]
+            for row in rows.as_iter():
+                fields=exact_list(row,9)
+                parsed.append(PoolInventoryRecord(*(bytes32(v.as_atom()) for v in fields[:4]),*(uint(v) for v in fields[4:])).validate())
+            result=canonical_inventory(parsed)
+            if Program.to([r.as_program_value() for r in result])!=rows:raise ValueError('Noncanonical inventory')
+            current.validate(result)
+            return result
+        if tag==b'STABLE_FOR_RESERVE_DEED':
+            if expected.config().pool_puzzle_version not in (9,10):raise ValueError('Reserve sales unavailable for this generation')
+            v=exact_list(values,15); prior=decode_rows(v[0]);deed_id=bytes32(v[1].as_atom());gross=uint(v[10])
+            removed=[r for r in prior if r.deed_launcher_id==deed_id]
+            if len(removed)!=1 or gross*1000!=removed[0].deed_value_micro_usd:
+                raise ValueError('Stable sale differs from governed inventory')
+            inventory=tuple(r for r in prior if r!=removed[0])
+            e=replace(e,inventory_nav_micro_usd=e.inventory_nav_micro_usd-gross*1000,
+                treasury_assets_micro_usd=e.treasury_assets_micro_usd+gross*1000,deed_count=e.deed_count-1)
+        elif tag==b'CLAIM_FUNDED_RESERVE':
+            rows,deed_id,_,_,_,_,gross=exact_list(values,7)
+            prior=decode_rows(rows)
+            removed=[r for r in prior if r.deed_launcher_id==deed_id.as_atom()]
+            if len(removed)!=1:raise ValueError('Unknown reserve deed')
+            inventory=tuple(r for r in prior if r!=removed[0])
+            e=replace(e,inventory_nav_micro_usd=e.inventory_nav_micro_usd-removed[0].deed_value_micro_usd,
+                treasury_assets_micro_usd=e.treasury_assets_micro_usd+split(uint(gross))[0]*1000,deed_count=e.deed_count-1)
+        else:
+            v=exact_list(values,7)
+            if expected.config().pool_puzzle_version == 10 and e.deed_count:
+                # The pre-spend singleton is already authenticated above. A cash exit leaves
+                # its inventory commitment unchanged. Consumers retain their verified rows.
+                if current.inventory_root == inventory_root(()):
+                    raise ValueError('Pool with deeds has an empty inventory commitment')
+            else:
+                inventory=()
+                current.validate(inventory)
+            if expected.config().pool_puzzle_version != 10 and e.proven_liabilities_micro_usd:
+                raise ValueError('Historical cash exits must be liability-free')
+            gross,parts=accounting(assets=e.treasury_assets_micro_usd,nav=e.inventory_nav_micro_usd,
+                liabilities=e.proven_liabilities_micro_usd,count=e.deed_count,
+                cash=uint(v[1]),total=e.total_sols_mojos,reserve=e.reserve_sols_mojos,tender=uint(v[2]))
+            if parts[0]!=uint(v[4]):
+                raise ValueError('Cash transition differs from governed projection')
+            e=replace(e,treasury_assets_micro_usd=e.treasury_assets_micro_usd-gross*1000,reserve_sols_mojos=e.reserve_sols_mojos+uint(v[2]))
+        st=replace(current,inventory_root=current.inventory_root if inventory is None else inventory_root(inventory),
+            economics=e.validate(),state_version=current.state_version+1)
+        if inventory is not None:
+            st.validate(inventory)
+        after=expected.with_economics(st)
     elif tag in (b'\x01',b'\x02',b'\x03') and isinstance(expected,GenerationPool):
         after=replay_pool_swap(expected,action.as_int(),values)
         from solslot_puzzles.sols_pool_v4 import PoolInventoryRecord,canonical_inventory
@@ -174,7 +242,7 @@ def reconstruct_economic_successor(spend:CoinSpend, expected:EconomicComponent) 
     successor=Coin(spend.coin.name(),puzzle_for_singleton(expected.launcher_id,after.inner()).get_tree_hash(),uint64(1))
     expected_outputs=[successor]
     if tag==b'\x03' and isinstance(expected,GenerationPool):
-        params=exact_list(values,41);plan=list(params[40].as_iter())
+        params=exact_list(values,41+int(expected.config().pool_puzzle_version in (9,10)));plan=list(params[40].as_iter())
         if plan[0].first().as_atom()==spend.coin.name():
             mod=load_puzzle('generation_batch_payout_v1.clsp');cfg=expected.config()
             payout=mod.curry(mod.get_tree_hash(),expected.generation,cfg.cat_mod_hash,

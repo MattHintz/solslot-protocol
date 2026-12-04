@@ -264,6 +264,7 @@ class IdentityVaultGenesis:
     custody_hash: bytes32
     full_puzzle_hash: bytes32
     recovery_bls_pubkey: bytes
+    network: str = 'testnet11'
 
 
 @dataclass(frozen=True)
@@ -886,6 +887,7 @@ def build_admin_identity_vault(
             custody_hash,
         ),
         recovery_bls_pubkey=recovery_key,
+        network=network,
     )
 
 
