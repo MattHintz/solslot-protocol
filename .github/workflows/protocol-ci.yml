@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: MattHintz/solslot-api
-          ref: 6f49e5f95a8b95b65569741560b066824b1c15d7
+          ref: 37f0acb5f35a19afd550067248bde57f2e411767
           path: solslot-api
           persist-credentials: false
 
