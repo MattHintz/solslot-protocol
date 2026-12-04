@@ -337,7 +337,16 @@ def _keccak256(data: bytes) -> bytes:
     return h.digest()
 
 
-def eip712_domain_separator() -> bytes:
+def vault_authorization_chain_id(network: str) -> int:
+    """Ethereum signing domain for the selected Chia deployment."""
+    if network == "testnet11":
+        return EIP712_DOMAIN_CHAIN_ID
+    if network == "mainnet":
+        return 1
+    raise ValueError("unsupported Chia vault network")
+
+
+def eip712_domain_separator(*, network: str = "testnet11") -> bytes:
     """Return the 32-byte EIP-712 DOMAIN_SEPARATOR for the Solslot domain.
 
     Formula (EIP-712, no verifyingContract/salt):
@@ -358,11 +367,11 @@ def eip712_domain_separator() -> bytes:
     )
     name_hash = _keccak256(EIP712_DOMAIN_NAME.encode("utf-8"))
     version_hash = _keccak256(EIP712_DOMAIN_VERSION.encode("utf-8"))
-    chain_id_pad = EIP712_DOMAIN_CHAIN_ID.to_bytes(32, "big")
+    chain_id_pad = vault_authorization_chain_id(network).to_bytes(32, "big")
     return _keccak256(domain_typehash + name_hash + version_hash + chain_id_pad)
 
 
-def eip712_prefix_and_domain_separator() -> bytes:
+def eip712_prefix_and_domain_separator(*, network: str = "testnet11") -> bytes:
     """Return the 34-byte `0x1901 || DOMAIN_SEPARATOR` bytestring.
 
     This is the exact value of `PREFIX_AND_DOMAIN_SEPARATOR` in
@@ -374,13 +383,15 @@ def eip712_prefix_and_domain_separator() -> bytes:
         >>> from solslot_puzzles.vault_driver import eip712_prefix_and_domain_separator
         >>> "0x" + eip712_prefix_and_domain_separator().hex()
     """
-    return b"\x19\x01" + eip712_domain_separator()
+    return b"\x19\x01" + eip712_domain_separator(network=network)
 
 
 def eip712_typed_data_for_vault_spend(
     spend_case: bytes,
     deed_launcher_id: bytes32,
     vault_coin_id: bytes32,
+    *,
+    network: str = "testnet11",
 ) -> dict:
     """Return the JSON-serializable typed-data dict for `eth_signTypedData_v4`.
 
@@ -414,7 +425,7 @@ def eip712_typed_data_for_vault_spend(
         "domain": {
             "name": EIP712_DOMAIN_NAME,
             "version": EIP712_DOMAIN_VERSION,
-            "chainId": EIP712_DOMAIN_CHAIN_ID,
+            "chainId": vault_authorization_chain_id(network),
         },
         "primaryType": "SolslotVaultSpend",
         "message": {
@@ -429,6 +440,8 @@ def signing_message_for_vault_spend(
     spend_case: bytes,
     deed_launcher_id: bytes32,
     vault_coin_id: bytes32,
+    *,
+    network: str = "testnet11",
 ) -> bytes:
     """Compute the 32-byte EIP-712 digest that an EVM wallet produces for a vault spend.
 
@@ -444,7 +457,7 @@ def signing_message_for_vault_spend(
     struct_hash = _keccak256(
         typehash + spend_case_padded + bytes(deed_launcher_id) + bytes(vault_coin_id)
     )
-    return _keccak256(eip712_prefix_and_domain_separator() + struct_hash)
+    return _keccak256(eip712_prefix_and_domain_separator(network=network) + struct_hash)
 
 
 # ---------------------------------------------------------------------------

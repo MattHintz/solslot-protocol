@@ -17,10 +17,10 @@ PAYMENT_MODULES = ('generation_primary_payment_v1.clsp',
 def batch_bindings(*, generation, pool_id, sgt, statutes_id, treasury, oracle_pubkeys=(), pool_kernel_version=1):
     if sgt.generation != generation:
         raise ValueError('primary bindings require the same issued SGT generation')
-    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2):
+    if type(pool_kernel_version) is not int or pool_kernel_version not in (1, 2, 4, 9, 10):
         raise ValueError('primary route requires an exact supported pool kernel')
     return Program.to([generation, singleton_struct(pool_id),
-        load_puzzle(f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(), sgt.program(),
+        load_puzzle('generation_pool_mainnet_reserve_sale_candidate.clsp' if pool_kernel_version==10 else 'generation_pool_reserve_sale_v5.clsp' if pool_kernel_version==9 else 'generation_pool_available_cash_v4.clsp' if pool_kernel_version==4 else f'generation_pool_v{pool_kernel_version}.clsp').get_tree_hash(), sgt.program(),
         singleton_struct(statutes_id), treasury,
         [load_puzzle(n).get_tree_hash() for n in PAYMENT_MODULES], list(oracle_pubkeys)])
 
@@ -50,6 +50,7 @@ def _inventory_inner_builder(bindings, inventory_version=4):
 
 
 def reservation_module(inventory_version):
+    if inventory_version==6: return load_puzzle('generation_primary_reserved_mainnet_v1.clsp')
     if inventory_version == 5:
         return load_puzzle('generation_primary_reserved_v1.clsp')
     if inventory_version != 4:
@@ -61,10 +62,16 @@ def inventory_module(bindings, inventory_version=4):
     values = list(bindings.as_iter())
     if values and len(values) != 8:
         raise ValueError('primary bindings require the exact eight-field contract')
-    restricted = bool(values) and values[2].as_atom() == load_puzzle('generation_pool_v2.clsp').get_tree_hash()
+    joined = bool(values) and values[2].as_atom() == load_puzzle('generation_pool_mainnet_reserve_sale_candidate.clsp').get_tree_hash()
+    if inventory_version == 6:
+        if not joined: raise ValueError('This rehearsal requires the selected joined pool')
+        return load_puzzle('generation_primary_inventory_mainnet_v1.clsp')
+    if joined: raise ValueError('The joined pool requires version 6 inventory')
+    restricted = bool(values) and values[2].as_atom() in tuple(load_puzzle(n).get_tree_hash() for n in ('generation_pool_v2.clsp','generation_pool_available_cash_v4.clsp','generation_pool_reserve_sale_v5.clsp'))
     if inventory_version == 5:
-        if not restricted:
-            raise ValueError('Sepolia generation inventory requires the current pool bindings')
+        # Only the explicitly rehearsed Sepolia pool has this private profile.
+        if not values or values[2].as_atom() != load_puzzle('generation_pool_v2.clsp').get_tree_hash():
+            raise ValueError('Sepolia generation inventory requires the approved pool bindings')
         return load_puzzle('generation_primary_inventory_v3.clsp')
     if inventory_version != 4:
         raise ValueError('unsupported generation primary inventory version')

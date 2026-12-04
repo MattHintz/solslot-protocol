@@ -20,6 +20,10 @@ def test_inventory_covers_every_new_generation_contract():
     actual={p.name for p in PUZZLES.glob('generation_*.clsp')}
     actual.add('vault_singleton_inner_generation_v1.clsp')
     actual.add('vault_sols_generation_v1.clsp')
+    for name in ('vault_holder_resale_v1.clsp', 'mainnet_governance_reserve_status_candidate.clsp'):
+        assert (PUZZLES/name).is_file()
+        actual.add(name)
+    assert len(GENERATION_PUZZLE_FILENAMES) == len(actual)
     assert actual==set(GENERATION_PUZZLE_FILENAMES)
 
 

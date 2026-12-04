@@ -14,9 +14,9 @@ class SignedPrimaryPrice:
     round: OracleRoundV1
     signatures: tuple[tuple[int, bytes], ...]
 
-    def verify(self, pubkeys, *, asset, decimals, expires_at, maximum_age):
+    def verify(self, pubkeys, *, asset, decimals, expires_at, maximum_age, network='testnet11'):
         r = self.round
-        if (r.network != 'testnet11' or r.asset_id != asset or r.asset_decimals != decimals
+        if (network not in ('testnet11', 'mainnet') or r.network != network or r.asset_id != asset or r.asset_decimals != decimals
                 or r.operator_set_root != oracle_operator_set_root(pubkeys)
                 or not r.valid_from < expires_at <= r.valid_until
                 or r.valid_until-r.valid_from > maximum_age

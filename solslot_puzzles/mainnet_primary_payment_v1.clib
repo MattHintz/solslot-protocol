@@ -1,0 +1,10 @@
+; V6 uses canonical Ethereum USDC and USDT, Base native USDC and standard bridged USDT.
+; Each token is left-padded to a 32-byte source asset in the payment commitment.
+(
+  (defun-inline mainnet-stablecoin-pair (chain asset)
+    (or
+      (and (= chain 1) (= asset 0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48))
+      (and (= chain 1) (= asset 0x000000000000000000000000dac17f958d2ee523a2206206994597c13d831ec7))
+      (and (= chain 8453) (= asset 0x000000000000000000000000833589fcd6edb6e08f4c7c32d4f71b54bda02913))
+      (and (= chain 8453) (= asset 0x000000000000000000000000fde4c96c8593536e31f229ea8f37b2ada2699bb2))))
+)

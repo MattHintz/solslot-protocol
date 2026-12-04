@@ -191,7 +191,9 @@ never evidence that this contract already performs that distribution.
     if not isinstance(terms,PrimaryMintTermsV3):
         raise ValueError('fee assessment requires the exact reviewed primary inventory terms')
     terms=replace(terms)
-    if terms.network!='testnet11' or terms.inventory_version not in (2,3,4):
+    supported = ((terms.network == 'testnet11' and terms.inventory_version in (2, 3, 4))
+                 or (terms.network == 'mainnet' and terms.inventory_version == 6))
+    if not supported:
         raise ValueError('batch fee assessment is limited to explicit-subtotal Testnet inventory')
     if (any(type(v) is not int or not 0<=v<2**64 for v in (terms.base_amount_minor,terms.technology_fee_bps,
             terms.technology_fee_minor,terms.subtotal_minor)) or not terms.base_amount_minor

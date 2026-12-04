@@ -15,11 +15,11 @@ from chia.wallet.util.compute_additions import compute_additions_with_cost
 from chia_rs.sized_bytes import bytes32
 
 from solslot_puzzles import load_puzzle
-from solslot_puzzles.generation_governance import Governance, ADMIN_APPROVAL_SECONDS, ballot_witnesses
+from solslot_puzzles.generation_governance import Governance, ADMIN_APPROVAL_SECONDS, MAX_UINT64, ballot_witnesses
 from solslot_puzzles.generation_registry import Registry, inner_solution
 from solslot_puzzles.generation_sgt import SGTBindings, SGTOutput, ledger_inner, transition_digest, transition_witness
 from solslot_puzzles.generation_transactions import MAX_NATIVE_COST, NativeOperation, SingletonTip, _authorities, _tip
-from solslot_puzzles.generation_vault import authorization_solution, owner_solution, sgt_owner
+from solslot_puzzles.generation_vault import authorization_solution, owner_solution, sgt_owner, vault_module
 from solslot_puzzles.holdings import HoldingsTree, HoldingKind
 from solslot_puzzles.admin_authority_v3_driver import (
     admin_authority_v3_inner_mod_hash,
@@ -76,12 +76,13 @@ class CustodyAuthorization:
     vault: SingletonTip
     expires_at: int
     evm_signature: bytes = b''
+    network: str = 'testnet11'
 
     def validate(self, bindings):
         lineage = self.holding.validate(bindings)
         self.vault.validate()
         mod, _ = self.vault.inner.uncurry()
-        if (mod.get_tree_hash() != load_puzzle('vault_singleton_inner_generation_v1.clsp').get_tree_hash()
+        if (mod.get_tree_hash() != vault_module(self.network).get_tree_hash()
                 or sgt_owner(bindings.generation, self.vault.launcher_id).get_tree_hash() != self.holding.descriptor.owner):
             raise ValueError('SGT holding requires its exact generation custody vault')
         if type(self.expires_at) is not int or not 0 < self.expires_at < 2**64:
@@ -161,7 +162,7 @@ def _lock(governance, holdings, snapshot, proposal, authorizations):
 def open_proposal(governance: Governance, gov_tip: SingletonTip, registry: Registry, reg_tip: SingletonTip,
                   holdings: CurrentHoldings, bill: Program, administrator: SingletonTip,
                   publication_spends: tuple[CoinSpend,...], publication_issued_at: int,
-                  sponsors: tuple[CustodyAuthorization,...]) -> BallotOperation:
+                  sponsors: tuple[CustodyAuthorization,...], *, voting_seconds: int | None = None) -> BallotOperation:
     """Publication spends are the reviewed owner-plus-one authority operation.
 
     Native authority/cross-announcement and signature checks are not replaced
@@ -176,17 +177,24 @@ def open_proposal(governance: Governance, gov_tip: SingletonTip, registry: Regis
             or type(publication_issued_at) is not int
             or not 0 < publication_issued_at < 2**64-ADMIN_APPROVAL_SECONDS):
         raise ValueError('exact native publication consent and its issue time are required')
+    duration = governance.proposal_duration(voting_seconds)
+    publication_expires_at = publication_issued_at + ADMIN_APPROVAL_SECONDS
+    if duration is not None and publication_expires_at + duration > MAX_UINT64:
+        raise ValueError('voting deadline exceeds the consensus timestamp range')
     ids=[a.holding.coin.name() for a in sponsors]
-    opened,clock = governance.opened(gov_tip.coin,bill,holdings.tree,holdings.sequence,ids)
+    opened,clock = governance.opened(gov_tip.coin,bill,holdings.tree,holdings.sequence,ids,voting_seconds=duration)
     proposal=opened.active.proposal_id
     snapshot_spend=holdings.tip.spend(Program.to([b'SNAPSHOT',[gov_tip.inner.get_tree_hash(),proposal]]))
     snapshot_tip=holdings.tip.advanced(snapshot_spend,holdings.tip.inner)
     snapshot_state=replace(holdings,tip=snapshot_tip)
     ballots,locks,custodies,updated,outputs=_lock(governance,snapshot_state,holdings.tree,proposal,sponsors)
     reg_spend=reg_tip.spend(inner_solution('AUTHORIZE_NEW',reg_tip.coin,[1,gov_tip.coin.puzzle_hash,proposal,bill]))
-    gov_spend=gov_tip.spend(inner_solution('OPEN',gov_tip.coin,[administrator.inner.get_tree_hash(),
-        publication_issued_at,publication_issued_at+ADMIN_APPROVAL_SECONDS,reg_tip.inner.get_tree_hash(),
-        holdings.tip.inner.get_tree_hash(),holdings.tree.root.program(),holdings.sequence,bill,ballots]))
+    opening = [administrator.inner.get_tree_hash(), publication_issued_at, publication_expires_at,
+               reg_tip.inner.get_tree_hash(), holdings.tip.inner.get_tree_hash(), holdings.tree.root.program(),
+               holdings.sequence, bill, ballots]
+    if duration is not None:
+        opening.append(duration)
+    gov_spend = gov_tip.spend(inner_solution('OPEN', gov_tip.coin, opening))
     authority_spend=next(s for s in publication_spends if s.coin==administrator.coin)
     authority_tip=_publication_continuation(administrator,authority_spend,generation=governance.sgt.generation,
         target=gov_tip.coin.puzzle_hash,proposal=proposal,issued_at=publication_issued_at)

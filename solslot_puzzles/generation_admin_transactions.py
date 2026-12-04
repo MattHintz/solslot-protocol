@@ -20,7 +20,7 @@ from solslot_puzzles.admin_authority_v3_driver import (GenesisAdminAuthorityV3, 
     IDENTITY_LAUNCHER_AMOUNTS, build_admin_identity_vault, build_authority_operational_mips_spend,
     build_identity_operational_action, build_identity_operational_solution, build_operational_solution,
     make_inner_puzzle, parse_inner_puzzle)
-from solslot_puzzles.eip712_helpers import (TESTNET11_GENESIS_CHALLENGE, eip712_hash_to_sign,
+from solslot_puzzles.eip712_helpers import (genesis_challenge_for_network, eip712_hash_to_sign,
     eip712_prefix_and_domain_separator, eip712_typed_data_for_coin_spend, normalize_eip712_member_signature)
 from solslot_puzzles.generation_admin import publication_action, pause_action
 from solslot_puzzles.generation_registry import Registry, inner_solution, singleton_struct
@@ -39,11 +39,11 @@ class AdministratorIdentityTip:
         if type(i.slot) is not int or i.slot not in (0,1,2) or i.launcher_amount != IDENTITY_LAUNCHER_AMOUNTS[i.slot]:
             raise ValueError('administrator identity slot or conserved amount changed')
         rebuilt = build_admin_identity_vault(slot=i.slot,launcher_id=i.launcher_id,
-            authority_launcher_id=authority_id,network='testnet11',
+            authority_launcher_id=authority_id,network=i.network,
             daily_compressed_pubkey=i.daily_compressed_pubkey,recovery_bls_pubkey=i.recovery_bls_pubkey)
         if (rebuilt.custody_reveal != i.custody_reveal or rebuilt.custody_hash != i.custody_hash
                 or rebuilt.full_puzzle_hash != i.full_puzzle_hash or rebuilt.daily_member_hash != i.daily_member_hash):
-            raise ValueError('identity keys do not reconstruct their exact Testnet11 custody policy')
+            raise ValueError('identity keys do not reconstruct their exact network custody policy')
         if (self.coin.amount != i.launcher_amount or self.coin.puzzle_hash != i.full_puzzle_hash
                 or self.coin.parent_coin_info != self.parent.coin.name()):
             raise ValueError('current identity coin differs from its reviewed policy and parent')
@@ -65,7 +65,8 @@ class AdministratorIdentityTip:
 
 def validate_frozen_administrator(authority:GenesisAdminAuthorityV3):
     old=parse_inner_puzzle(authority.inner_puzzle)
-    if (authority.authority_puzzle_version!=4 or old.authority_puzzle_version!=4
+    if (len({identity.network for identity in authority.identity_vaults}) != 1
+            or authority.authority_puzzle_version!=4 or old.authority_puzzle_version!=4
             or old.state.authority_version!=1 or old.state.pending_kind
             or old.authority_launcher_id!=authority.authority_launcher_id
             or old.source_manifest_hash!=authority.source_manifest_hash
@@ -108,9 +109,10 @@ class AdministratorChallenge:
     delegated_hash: bytes32
     digest: bytes32
     public_key: bytes
+    network: str = 'testnet11'
 
     def typed_data(self):
-        return eip712_typed_data_for_coin_spend(network='testnet11',coin_id=self.coin_id,
+        return eip712_typed_data_for_coin_spend(network=self.network,coin_id=self.coin_id,
             delegated_puzzle_hash=self.delegated_hash)
 
 
@@ -150,7 +152,8 @@ class PreparedAdministratorAction:
             raise ValueError('operational authority differs from its frozen recovery policy')
         for slot, tip in enumerate(self.identities):
             tip.validate(self.administrator.launcher_id)
-            if (tip.identity.slot != slot or tip.identity.launcher_id != live.identity_launcher_ids[slot]
+            if (tip.identity.network != self.authority.identity_vaults[slot].network
+                    or tip.identity.slot != slot or tip.identity.launcher_id != live.identity_launcher_ids[slot]
                     or tip.identity.custody_hash != live.state.current_identity_custody_hashes[slot]):
                 raise ValueError('identity is not current in this exact authority')
         self.delegated()
@@ -158,7 +161,8 @@ class PreparedAdministratorAction:
 
     def challenges(self):
         self.validate(); delegated = self.delegated()
-        prefix = eip712_prefix_and_domain_separator(TESTNET11_GENESIS_CHALLENGE)
+        network = self.authority.identity_vaults[0].network
+        prefix = eip712_prefix_and_domain_separator(genesis_challenge_for_network(network))
         result = []
         for slot in (0,self.coadministrator_slot):
             tip = self.identities[slot]
@@ -166,7 +170,7 @@ class PreparedAdministratorAction:
                 current_authority_inner_puzzle=self.administrator.inner,authority_delegated_puzzle=delegated)
             digest = eip712_hash_to_sign(prefix,tip.coin.name(),action.get_tree_hash())
             result.append(AdministratorChallenge(slot,tip.coin.name(),action.get_tree_hash(),digest,
-                tip.identity.daily_compressed_pubkey))
+                tip.identity.daily_compressed_pubkey,network))
         return tuple(result)
 
 

@@ -23,6 +23,7 @@ GENERATION_PUZZLE_FILENAMES = (
     'generation_holdings_ledger_v1.clsp',
     'generation_mint_logic_v1.clsp',
     'generation_mint_v1.clsp',
+    'generation_mint_mainnet_v1.clsp',
     'generation_parameter_logic_v1.clsp',
     'generation_parameters_v1.clsp',
     'generation_statutes_logic_v1.clsp',
@@ -44,4 +45,10 @@ GENERATION_PUZZLE_FILENAMES = (
     'vault_singleton_inner_generation_v1.clsp',
     'generation_primary_inventory_v3.clsp',
     'generation_primary_reserved_v1.clsp',
+    'generation_pool_v3.clsp',
+    'generation_primary_inventory_mainnet_v1.clsp',
+    'generation_primary_reserved_mainnet_v1.clsp',
 )
+
+# Isolated candidate profile. Both joined kernels and their reserve programs are covered.
+GENERATION_PUZZLE_FILENAMES += ('generation_available_cash_policy_v1.clsp', 'generation_claim_cash_custody_v1.clsp', 'generation_governance_reserve_status_v1.clsp', 'generation_pool_available_cash_v4.clsp', 'generation_pool_funded_reserve_v3.clsp', 'generation_pool_reserve_sale_v5.clsp', 'generation_reserve_sale_policy_v1.clsp', 'vault_holder_resale_v1.clsp', 'generation_pool_mainnet_reserve_sale_candidate.clsp', 'mainnet_governance_reserve_status_candidate.clsp')

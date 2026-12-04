@@ -36,9 +36,9 @@ class GenerationStatutesSource:
                 or s.launcher_id!=launcher or s.component().kernel_hash!=config.statutes_inner_mod_hash
                 or pauses or pause is not None or tip.launcher_id!=r.launcher_id or tip.inner!=r.inner()):
             raise ValueError('settlement requires the actual canonical generation statutes and pause registry')
-        from solslot_puzzles import load_puzzle
+        from solslot_puzzles.pool_v4_driver import pool_v4_inner_mod
         expected_pool=Component(config.component_id,config.pool_launcher_id,
-            load_puzzle('generation_pool_v2.clsp' if config.pool_puzzle_version == 7 else 'generation_pool_v1.clsp').get_tree_hash(),config.module_hash,config.version,config.compatibility)
+            pool_v4_inner_mod(config.pool_puzzle_version).get_tree_hash(),config.module_hash,config.version,config.compatibility)
         if expected_pool not in r.components:
             raise ValueError('pool policy differs from the confirmed registry')
         tip.validate()

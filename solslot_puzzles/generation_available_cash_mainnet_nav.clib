@@ -1,0 +1,64 @@
+; Cash redemption of an original offer at the net value recorded by this pool.
+(
+  (defconstant CC_MOD 0x9233191da3905dca72baf81d3b5b0e59b86d206ee614ddeff6c30c8efb82fd4f)
+  (defun cc-custody (gen mine asset)
+    (curry_hashes CC_MOD (sha256 1 CC_MOD) (sha256 1 gen) (sha256tree mine) (sha256 1 asset)))
+  (defun cc-fees (stat rewards revenue)
+    (rc-add-payment (nth 11 stat) rewards (list (nth 11 stat))
+        (rc-add-payment (company-revenue stat) revenue (list (company-revenue stat)) ())))
+  (defun cc-offer-announcement (asset nonce pays)
+    (list ASSERT_PUZZLE_ANNOUNCEMENT (sha256 (rc-cat asset RC_OFFER) (sha256tree (c nonce pays)))))
+  (defun cc-paid (self mine stat market root bootstrap nav assets liabilities count total reserve seq pool-id
+                 coin gross tender dest requested nonce deadline rewards revenue)
+    (assert (= requested (- gross rewards revenue)) (> requested 0) (is-uint64 (+ seq 1))
+      (merge-lists (list
+        (list CREATE_COIN (compute-inner-ph self mine stat market root bootstrap
+             nav (- assets (* 1000 gross)) liabilities count total (+ reserve tender) (+ seq 1)) 1)
+        (list ASSERT_BEFORE_SECONDS_ABSOLUTE deadline)
+        (list ASSERT_CONCURRENT_SPEND coin)
+        (list ASSERT_CONCURRENT_SPEND (sha256 coin (rc-cat (nth 10 stat) RC_OFFER) gross))
+        (list CREATE_PUZZLE_ANNOUNCEMENT (sha256tree (list "SOLSLOT_CASH_RELEASE_V1"
+          (nth 0 (nth 8 market)) pool-id coin (nth 10 stat) gross)))
+        (list ASSERT_COIN_ANNOUNCEMENT (sha256 coin (sha256tree (list "SOLSLOT_CASH_SPENT_V1"
+            pool-id coin (nth 10 stat) gross))))
+        (cc-offer-announcement (nth 10 stat) nonce (list (list dest requested (list dest))))
+        (cc-offer-announcement (sols-tail stat) (sha256tree (list "SOLSLOT_CASH_SOLS_V1" pool-id coin))
+           (list (list (reserve-puzhash market) tender (list (reserve-puzhash market)))))
+        (list REMARK "SOLSLOT_AVAILABLE_CASH_V1" coin tender gross dest requested rewards revenue))
+        (if (+ rewards revenue) (list (cc-offer-announcement (nth 10 stat)
+          (sha256tree (list "SOLSLOT_CASH_FEES_V1" pool-id coin)) (cc-fees stat rewards revenue))) ()))))
+  (defun cc-value (self mine stat market root bootstrap nav assets liabilities count total reserve seq id
+                   parent amount tender dest requested nonce deadline gross)
+    (assert (is-uint64 gross) (> gross 0) (gte amount gross) (gte (- assets liabilities) (* gross 1000))
+      (cc-paid self mine stat market root bootstrap nav assets liabilities count total reserve seq id
+        (sha256 parent (rc-cat (nth 10 stat) (protocol-treasury stat)) amount)
+        gross tender dest requested nonce deadline (/ (* gross 30) 10000) (/ (* gross 70) 10000))))
+  (defun cc-check (self mine stat market root bootstrap nav assets liabilities count total reserve seq id
+                   parent amount tender dest requested nonce deadline)
+    (assert (is-uint64 nav) (is-uint64 liabilities) (is-uint64 count) (is-size-b32 root)
+      (if count (all (not (= root (sha256tree ()))) (> (- total reserve) tender))
+          (all (= root (sha256tree ())) (not nav)))
+      (> seq 1) bootstrap (is-uint64 assets) (> assets liabilities) (= assets (* 1000 (/ assets 1000)))
+      (is-uint64 total) (is-uint64 reserve) (> total reserve)
+      (is-uint64 tender) (> tender 0) (gte (- total reserve) tender)
+      (is-size-b32 parent) (is-uint64 amount) (> amount 0) (is-uint64 requested)
+      (is-size-b32 dest) (not (= dest ZERO_B32)) (is-size-b32 nonce)
+      (is-uint64 deadline) (> deadline 0)
+      (= (cat-mod market) RC_CAT) (= (offer-mod market) RC_OFFER)
+      (cc-value self mine stat market root bootstrap nav assets liabilities count total reserve seq id parent amount tender
+        dest requested nonce deadline (/ (* tender (- (+ assets nav) liabilities)) (* 1000 (- total reserve))))))
+  ; AUTHORIZING a new offer is permissionless until governance pauses scope 4.
+  ; Bind the receipt to the canonical registry, exact pool input, and all terms.
+  (defun cc-permission (market id args)
+    (assert (is-size-b32 (nth 7 (nth 8 market))) (not (= (nth 7 (nth 8 market)) ZERO_B32))
+      (list RECEIVE_MESSAGE 18
+        (sha256tree (list "ALLOW_NEW" (nth 0 (nth 8 market)) 4
+          (sha256tree (list "SOLSLOT_CASH_EXIT_PERMISSION_V1" (nth 0 (nth 8 market)) id args))
+          (list "SOLS_FOR_AVAILABLE_CASH" id)))
+        (calculate_full_puzzle_hash (nth 1 (nth 8 market)) (nth 7 (nth 8 market))))))
+  (defun cc-exit (self mine stat market root bootstrap nav assets liabilities count total reserve seq id args)
+    (assert (= (length args) 7)
+      (c (cc-permission market id args)
+       (cc-check self mine stat market root bootstrap nav assets liabilities count total reserve seq id
+         (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))))
+)

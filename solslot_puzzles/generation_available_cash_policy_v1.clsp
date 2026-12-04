@@ -1,0 +1,6 @@
+; Explicit opt-in policy for the all-cash proof. A policy without this action
+; fails closed. A fulfilled property obligation may still be collected.
+(mod (action request . rest)
+  (if (= action "CASH_EXIT") (= request "AVAILABLE_CASH")
+    (if (= action "SWAP") (if (any (= request 1) (= request 2) (= request 3)) 1 (x))
+      (if (all (= action "READ") (any (= request "STATE") (= request "PROVE_STATE"))) 1 (x)))))

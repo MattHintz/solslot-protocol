@@ -101,7 +101,8 @@ def fund_redemption(governance: Governance, gov_tip: SingletonTip, registry: Reg
         raise ValueError('new redemption funding is paused; existing funded claims remain available')
     action = governance.action_key(proposal, bill)
     execute = gov_tip.spend(inner_solution('EXECUTE', gov_tip.coin, [proposal, bill,
-        governance.approved.proof(action), bytes32.zeros, reg_tip.inner.get_tree_hash()]))
+        governance.approved.proof(action), bytes32.zeros, reg_tip.inner.get_tree_hash(),
+        *([governance.closed.proof(governance.funded_key(plan.collection_id))] if governance.reserve_status else [])]))
     permission = reg_tip.spend(inner_solution('AUTHORIZE_NEW', reg_tip.coin,
         [8, gov_tip.coin.puzzle_hash, action, bill]))
     inner = treasury_inner(governance, plan.payment_asset_id, deed_launcher_puzzle_hash)
