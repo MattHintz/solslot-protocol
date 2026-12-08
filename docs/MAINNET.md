@@ -11,10 +11,12 @@ Sols Lot, Inc. launched the Solslot protocol on Chia Mainnet on December 7, 2026
 | Protocol Genesis | [Block 9,680,247](https://xchplorer.com/blocks/height/9680247#tx-1) |
 | Genesis spend bundle ID | `2d2f18499b52914b567ea45853afb0af546212438035a9eae02cfd66733784a7` |
 | Reserve pool launcher ID | `e1381a667d62b22cc3f94e64e3efcedf060cd983cca37e4b9207ef1badeb7b95` |
-| SGT asset ID | `c3db01f7b4baa3695a6fc2456ec933e34d5de3258f124d778efb5f0a3a9c8286` |
-| SOLS asset ID | `566613671421ce11274cc0b181ad7466968aae5e29886d876d4ace89e2fb300f` |
+| SGT asset ID | `c3db01f7b4baa3695a6fc2456ec933e34d5de3258f124d778efb5f0a3a9c8286` · [SpaceScan](https://www.spacescan.io/token/c3db01f7b4baa3695a6fc2456ec933e34d5de3258f124d778efb5f0a3a9c8286) |
+| SOLS asset ID | `566613671421ce11274cc0b181ad7466968aae5e29886d876d4ace89e2fb300f` · [SpaceScan](https://www.spacescan.io/token/566613671421ce11274cc0b181ad7466968aae5e29886d876d4ace89e2fb300f) |
 
 Genesis issued **1,000,000 SGT governance units**. Three founder vaults received 10,000 each, and the remaining 970,000 entered a governed reserve with no voting power while held there. One SGT governance unit equals one raw unit. Genesis also placed **one raw SOLS unit** in the reserve, equal to **0.001 SOLS**. These are balances at Genesis.
+
+Use the full asset ID when looking up either token. Explorer profile names and verification badges are maintained by each service. A reader using the standard three CAT decimal places can display SGT's 1,000,000 raw governance units as 1,000 CAT. Solslot counts eligible SGT votes in raw units.
 
 ## From a property to a vault
 
