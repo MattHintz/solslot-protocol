@@ -1,4 +1,4 @@
-"""Offline validation of one completed Testnet11 gift against a separately saved wallet review.
+"""Offline validation of one completed gift against a separately saved wallet review.
 
 A signed file cannot prove that a coin ever existed or was confirmed. The current
 issuer registry, ID bridge ancestry, external payment records and inclusion all need
@@ -12,11 +12,13 @@ import re
 
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
 from chia.types.blockchain_format.program import Program
+from chia.types.coin_spend import make_spend
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import SINGLETON_MOD
 from chia_rs import (
     Coin,
     AugSchemeMPL,
     G1Element,
+    G2Element,
     MEMPOOL_MODE,
     ENABLE_KECCAK_OPS_OUTSIDE_GUARD,
     ENABLE_SECP_OPS,
@@ -29,8 +31,12 @@ from solslot_puzzles import load_puzzle
 from solslot_puzzles.generation_registry import singleton_struct
 from solslot_puzzles.native_offer_file import _bounded_native_offer_bundle
 from solslot_puzzles.protocol_config_driver import NETWORK_ID_TESTNET11
+from solslot_puzzles.eip712_helpers import MAINNET_GENESIS_CHALLENGE
 from solslot_puzzles.vault_driver import (
     DEFAULT_IDENTITY_ATTEST_ROOT,
+    eip712_typed_data_for_vault_spend,
+    signing_message_for_vault_spend,
+    verify_evm_signature,
     puzzle_for_p2_vault,
 )
 
@@ -70,8 +76,12 @@ def _check_wallet_spend(w, sp):
     )
 
 
-def inspect_verified_gift(encoded: str, review: dict, expected: str):
+def inspect_verified_gift(encoded: str, review: dict, expected: str, *, network="testnet11"):
     """Return the original signed bundle only after program, two-party and signature checks."""
+    _check(network in ("testnet11", "mainnet"), "Select an explicitly reviewed Chia network.")
+    domain = MAINNET_GENESIS_CHALLENGE if network == "mainnet" else NETWORK_ID_TESTNET11
+    modules = (load_puzzle("vault_singleton_inner_generation_mainnet_v1.clsp"),) if network == "mainnet" else (
+        load_puzzle("vault_singleton_inner_generation_v1.clsp"), load_puzzle("vault_holder_resale_v1.clsp"))
     bundle = _bounded_native_offer_bundle(encoded)
     try:
         _check(
@@ -94,19 +104,16 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
         _check(
             role in ("sender", "recipient")
             and req["role"] == role
-            and req["network"] == q["network"] == "testnet11"
+            and req["network"] == q["network"] == network
             and req["action"] == q["action"] == "VERIFIED_DEED_GIFT"
             and req["review_id"] == review["id"] == q["operationHash"]
             and q["priceMojos"] == q["networkFeeMojos"] == "0",
-            "Select the original, saved Testnet11 no-price transfer review.",
+            "Select the original no-price transfer review for the explicitly selected network.",
         )
         _check(
             len(req["all_spends"]) == 3 and len(req["coin_spends"]) == 1,
             "The saved review must contain all three native spends.",
         )
-        for w, sp in zip(req["all_spends"], xs):
-            _check_wallet_spend(w, sp)
-        _check_wallet_spend(req["coin_spends"][0], xs[0 if role == "sender" else 1])
         ts = q["timestamp"]
         _check(
             type(ts) is int
@@ -115,9 +122,33 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
             and q["expiresAt"] == ts + 120,
             "The saved gift deadline is invalid.",
         )
-        module = load_puzzle("vault_singleton_inner_generation_v1.clsp")
+        module = None
         ids = [_id(q[label + "VaultId"]) for label in ("sender", "recipient")]
-        owners = [_id(q[label + "Owner"], 48) for label in ("sender", "recipient")]
+        sides = ("sender", "recipient")
+        types = [q.get(side + "AuthType", "chia_bls") for side in sides]
+        _check(
+            all(t in ("chia_bls", "evm") for t in types), "Unsupported holder wallet."
+        )
+        owners = []
+        for i, side in enumerate(sides):
+            if types[i] == "evm":
+                from eth_keys import keys as evm_keys
+
+                public = _id(q[side + "PublicKey"], 33)
+                _check(
+                    evm_keys.PublicKey.from_compressed_bytes(
+                        public
+                    ).to_canonical_address()
+                    == _id(q[side + "Owner"], 20),
+                    "The EVM owner differs from the reviewed vault key.",
+                )
+            else:
+                public = _id(q[side + "Owner"], 48)
+                _check(
+                    _id(q.get(side + "PublicKey", q[side + "Owner"]), 48) == public,
+                    "The BLS owner differs from the reviewed vault key.",
+                )
+            owners.append(public)
         _check(
             ids[0] != ids[1] and owners[0] != owners[1],
             "The two reviewed holders must be distinct.",
@@ -156,6 +187,13 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
             if i < 2:
                 label = ("sender", "recipient")[i]
                 vm, vargs = puz.uncurry()
+                if i == 0:
+                    _check(
+                        vm
+                        in modules,
+                        "Unsupported holder gift vault program.",
+                    )
+                    module = vm
                 vals = _fields(vargs, 9)
                 args.append(vals)
                 root = _id(q[label + "IdentityRoot"])
@@ -163,7 +201,7 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
                     vm == module
                     and vals[0] == st
                     and vals[1].as_atom() == owners[i]
-                    and vals[2] == Program.to(1)
+                    and vals[2] == Program.to(3 if types[i] == "evm" else 1)
                     and root != DEFAULT_IDENTITY_ATTEST_ROOT
                     and vals[4].as_atom() == root
                     and vals[5].as_atom() == _id(q["bridgePolicyHash"])
@@ -232,6 +270,46 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
             ],
             [src, snd.name(), deed, before.get_tree_hash(), 1, target_ph, dd.name()],
         ]
+        # The stored unsigned review has both signature slots empty. A secp holder
+        # supplies the compact signature in that one slot. Verify the bytes both
+        # before and after that change against independently reconstructed actions.
+        reviewer = sides.index(role)
+        for i, act in enumerate(actions):
+            s = xs[i]
+            outer = _fields(Program.from_bytes(bytes(s.solution)), 3)
+            template = make_spend(
+                s.coin,
+                Program.from_bytes(bytes(s.puzzle_reveal)),
+                Program.to([outer[0], outer[1], act]),
+            )
+            _check_wallet_spend(req["all_spends"][i], template)
+            if i == reviewer:
+                _check_wallet_spend(req["coin_spends"][0], template)
+            if i > 1 or types[i] != "evm":
+                continue
+            action = b"m" if i == 0 else b"t"
+            vals = _fields(solutions[i], 5)
+            native_args = _fields(vals[4], 6)
+            slot = 3 if i == 0 else 5
+            sig = native_args[slot].as_atom()
+            _check(
+                len(sig) == 64
+                and verify_evm_signature(
+                    owners[i],
+                    signing_message_for_vault_spend(action, commit, s.coin.name(), network=network),
+                    sig,
+                ),
+                "The EVM owner did not sign this exact native gift.",
+            )
+            act[4][slot] = sig
+            if i == reviewer:
+                _check(
+                    req.get("typed_data")
+                    == eip712_typed_data_for_vault_spend(action, commit, s.coin.name(), network=network),
+                    "The saved wallet message differs from its signed native action.",
+                )
+        if types[reviewer] != "evm":
+            _check(req.get("typed_data") is None, "The review requires the BLS wallet.")
         _check(
             solutions == [Program.to(x) for x in actions],
             "The payload has a different action, holder or destination.",
@@ -240,7 +318,7 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
         cons, _, _ = validate_clvm_and_signature(
             bundle,
             2_000_000_000,
-            DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=NETWORK_ID_TESTNET11),
+            DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=domain),
             MEMPOOL_MODE | ENABLE_KECCAK_OPS_OUTSIDE_GUARD | ENABLE_SECP_OPS,
         )
         _check(
@@ -250,16 +328,21 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
             and not cons.agg_sig_unsafe,
             "Invalid fee, deadline or native signature.",
         )
+        bidx = [i for i, t in enumerate(types) if t == "chia_bls"]
         _check(
             AugSchemeMPL.aggregate_verify(
-                [G1Element.from_bytes(k) for k in owners],
+                [G1Element.from_bytes(owners[i]) for i in bidx],
                 [
-                    bytes(commit) + bytes(c.name()) + bytes(NETWORK_ID_TESTNET11)
-                    for c in [snd, rcv]
+                    bytes(commit)
+                    + bytes(xs[i].coin.name())
+                    + bytes(domain)
+                    for i in bidx
                 ],
                 bundle.aggregated_signature,
-            ),
-            "Both exact Testnet11 owner signatures are required.",
+            )
+            if bidx
+            else bundle.aggregated_signature == G2Element(),
+            "Both exact owner signatures for the selected network are required.",
         )
         results = {s.coin_id: s for s in cons.spends}
         for i, coin in enumerate([snd, rcv, dd]):
@@ -268,11 +351,15 @@ def inspect_verified_gift(encoded: str, review: dict, expected: str):
                 [(p, a) for p, a, _ in s.create_coin]
                 == [(child_ph if i == 2 else coin.puzzle_hash, 1)]
                 and [(bytes(k), msg) for k, msg in s.agg_sig_me]
-                == ([(owners[i], bytes(commit))] if i < 2 else []),
+                == (
+                    [(owners[i], bytes(commit))]
+                    if i < 2 and types[i] == "chia_bls"
+                    else []
+                ),
                 "The aggregate has the wrong signer or creates a different successor.",
             )
         return dict(
-            network="testnet11",
+            network=network,
             purpose="completed-verified-holder-gift",
             spendBundleId="0x" + bundle.name().hex(),
             reviewId="0x" + commit.hex(),
