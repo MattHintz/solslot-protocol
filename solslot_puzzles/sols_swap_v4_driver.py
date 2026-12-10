@@ -991,6 +991,7 @@ def _assemble_deed_to_sols_protocol(
     reserve_inner_puzzle: Program,
     quote_expires_at: int,
     statutes_source: "GenerationStatutesSource | None" = None,
+    funding_witness=None,
 ) -> _SolsSwapComponents:
     """Build one self-balancing protocol Offer for a deed deposit and Sols payout."""
     _assert_driver_config(config)
@@ -1247,6 +1248,14 @@ def _assemble_deed_to_sols_protocol(
         bridge_policy=zkpassport_bridge_policy_hash,
         quote_expires_at=quote_expires_at,
     )
+    reserve_pool_params = list(pool_inner_solution.as_iter())[4]
+    if config.pool_puzzle_version in (9, 10):
+        if funding_witness is None:
+            raise SolsSwapOfferError("Current collection funding witness required")
+        base = list(pool_inner_solution.as_iter())
+        pool_inner_solution = Program.to([*base[:4], [*base[4].as_iter(), funding_witness[0]]])
+    elif funding_witness is not None:
+        raise SolsSwapOfferError("Unexpected funding witness")
     pool_spend = make_spend(
         pool_coin,
         pool_full,
@@ -1326,7 +1335,7 @@ def _assemble_deed_to_sols_protocol(
         from solslot_puzzles.generation_sols_reserve import reserve_solution
         reserve_inner_solution = reserve_solution(config=config,state=receipt.current_state,
             pool_coin=pool_coin,reserve_coin=reserve_cat_coin,
-            pool_params=list(pool_inner_solution.as_iter())[4])
+            pool_params=reserve_pool_params)
         # Signing/review conditions are the actual constrained program output,
         # never the conditions accepted by historical faucet custody.
         reserve_conditions = reserve_inner_puzzle.run(reserve_inner_solution)
@@ -1367,7 +1376,8 @@ def _assemble_deed_to_sols_protocol(
     }
     return _SolsSwapComponents(
         coin_spends=(statutes_spend, vault_spend, p2_vault_spend, smart_deed_spend,
-                     pool_spend, *registry_spends, reserve_bundle.coin_spends[0]),
+                     pool_spend, *registry_spends,
+                     *(() if funding_witness is None else (funding_witness[1],)), reserve_bundle.coin_spends[0]),
         requested_payments=_pool_payments(requested, pool_coin.name()), driver_dict=drivers,
         reserve_signing_conditions=reserve_conditions,
     )
@@ -1568,6 +1578,7 @@ def build_deed_to_sols_protocol_offer(
     reserve_inner_puzzle: Program,
     quote_expires_at: int,
     statutes_source: "GenerationStatutesSource | None" = None,
+    funding_witness=None,
 ) -> DeedToSolsProtocolOffer:
     """Construct the existing strict Offer from canonical protocol components."""
     parts = _assemble_deed_to_sols_protocol(
@@ -1578,6 +1589,7 @@ def build_deed_to_sols_protocol_offer(
         pause=pause,
         statutes_state=statutes_state,
         statutes_source=statutes_source,
+        funding_witness=funding_witness,
         statutes_coin=statutes_coin,
         statutes_launcher_id=statutes_launcher_id,
         statutes_lineage_proof=statutes_lineage_proof,
@@ -1648,6 +1660,7 @@ def prepare_unsigned_deed_to_sols_swap(
     reserve_inner_puzzle: Program,
     quote_expires_at: int,
     statutes_source: "GenerationStatutesSource | None" = None,
+    funding_witness=None,
 ) -> UnsignedSolsSwapEvidence:
     """Prepare protocol evidence only; owner authorization and funding remain pending."""
     parts = _assemble_deed_to_sols_protocol(
@@ -1658,6 +1671,7 @@ def prepare_unsigned_deed_to_sols_swap(
         pause=pause,
         statutes_state=statutes_state,
         statutes_source=statutes_source,
+        funding_witness=funding_witness,
         statutes_coin=statutes_coin,
         statutes_launcher_id=statutes_launcher_id,
         statutes_lineage_proof=statutes_lineage_proof,
@@ -1687,7 +1701,9 @@ def prepare_unsigned_deed_to_sols_swap(
     )
     producer = parts.coin_spends[-1]
     base = parts.coin_spends
-    roles = ("statutes", "vault", "held_deed", "smart_deed", "pool") + (("pause_registry",) if statutes_source else ()) + ("sols_reserve",)
+    roles = (("statutes", "vault", "held_deed", "smart_deed", "pool")
+        + (("pause_registry",) if statutes_source else ())
+        + (("funding_registry",) if funding_witness is not None else ()) + ("sols_reserve",))
     backing = int(_reverse_quote(receipt).fresh_sols_mojos_minted)
     return _unsigned_swap_evidence(parts=parts, base=base, roles=roles, producer=producer,
         auth_type=vault_auth_type, direction="DEED_TO_SOLS", backing=backing)

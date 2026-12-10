@@ -6,7 +6,7 @@ state, requests keys or broadcasts. Callers must reconcile the same current
 authority/identity inputs before admission. Recovery stays in its existing
 policy and cannot be supplied as an operational delegated program here.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from chia.types.blockchain_format.coin import Coin
 from chia.types.blockchain_format.program import Program
@@ -14,6 +14,7 @@ from chia.types.coin_spend import CoinSpend, make_spend
 from chia.wallet.puzzles.singleton_top_layer_v1_1 import (SINGLETON_LAUNCHER_HASH, SINGLETON_MOD_HASH,
     lineage_proof_for_coinsol, puzzle_for_singleton, solution_for_singleton)
 from chia.wallet.util.compute_additions import compute_additions_with_cost
+from chia_rs import AugSchemeMPL, G1Element, G2Element
 from chia_rs.sized_bytes import bytes32
 
 from solslot_puzzles.admin_authority_v3_driver import (GenesisAdminAuthorityV3, IdentityVaultGenesis,
@@ -107,11 +108,25 @@ class AdministratorChallenge:
     slot: int
     coin_id: bytes32
     delegated_hash: bytes32
-    digest: bytes32
+    digest: bytes32 | None
     public_key: bytes
     network: str = 'testnet11'
 
+    @property
+    def signer_type(self):
+        return 'chia_bls' if len(self.public_key) == 48 else 'evm'
+
+    @property
+    def signing_message(self):
+        if self.signer_type == 'chia_bls':
+            # AGG_SIG_ME additional data equals the genesis challenge on
+            # both networks supported by this authority.
+            return bytes(self.delegated_hash + self.coin_id + genesis_challenge_for_network(self.network))
+        return self.digest
+
     def typed_data(self):
+        if self.signer_type == 'chia_bls':
+            raise ValueError('native administrator signs the identity coin spend in their Chia wallet')
         return eip712_typed_data_for_coin_spend(network=self.network,coin_id=self.coin_id,
             delegated_puzzle_hash=self.delegated_hash)
 
@@ -150,6 +165,10 @@ class PreparedAdministratorAction:
                 or self.authority.authority_launcher_id != self.administrator.launcher_id
                 or replace(live,state=old.state) != old):
             raise ValueError('operational authority differs from its frozen recovery policy')
+        daily_keys = {t.identity.daily_compressed_pubkey for t in self.identities}
+        recovery_keys = {t.identity.recovery_bls_pubkey for t in self.identities}
+        if len(daily_keys) != 3 or len(recovery_keys) != 3 or daily_keys & recovery_keys:
+            raise ValueError('current administrator and recovery keys must remain independent')
         for slot, tip in enumerate(self.identities):
             tip.validate(self.administrator.launcher_id)
             if (tip.identity.network != self.authority.identity_vaults[slot].network
@@ -168,10 +187,23 @@ class PreparedAdministratorAction:
             tip = self.identities[slot]
             action = build_identity_operational_action(identity=tip.identity,
                 current_authority_inner_puzzle=self.administrator.inner,authority_delegated_puzzle=delegated)
-            digest = eip712_hash_to_sign(prefix,tip.coin.name(),action.get_tree_hash())
+            digest = None if len(tip.identity.daily_compressed_pubkey) == 48 else eip712_hash_to_sign(prefix,tip.coin.name(),action.get_tree_hash())
             result.append(AdministratorChallenge(slot,tip.coin.name(),action.get_tree_hash(),digest,
                 tip.identity.daily_compressed_pubkey,network))
         return tuple(result)
+
+    def _identity_spend(self,slot,member):
+        tip = self.identities[slot]
+        solution = build_identity_operational_solution(identity=tip.identity,current_authority_inner_puzzle=self.administrator.inner,
+            current_identity_coin_id=tip.coin.name(),daily_member_solution=member,authority_delegated_puzzle=self.delegated())
+        return make_spend(tip.coin,puzzle_for_singleton(tip.identity.launcher_id,tip.identity.custody_reveal),
+            solution_for_singleton(lineage_proof_for_coinsol(tip.parent),tip.coin.amount,solution))
+
+    def signing_coin_spend(self,slot):
+        self.validate()
+        if type(slot) is not int or slot not in (0,self.coadministrator_slot) or len(self.identities[slot].identity.daily_compressed_pubkey) != 48:
+            raise ValueError('expected a selected native administrator')
+        return self._identity_spend(slot,Program.to([]))
 
 
 @dataclass(frozen=True)
@@ -179,6 +211,7 @@ class SignedAdministratorAction:
     spends: tuple[CoinSpend,...]
     administrator: SingletonTip
     identities: tuple[AdministratorIdentityTip,AdministratorIdentityTip,AdministratorIdentityTip]
+    aggregated_signature: G2Element = field(default_factory=G2Element)
 
 
 def complete_administrator_action(prepared: PreparedAdministratorAction, signatures: dict[int,bytes]):
@@ -198,19 +231,24 @@ def complete_administrator_action(prepared: PreparedAdministratorAction, signatu
         authority_delegated_puzzle=delegated,identity_records=mips.identity_records))
     successor = advance_operational_authority(administrator,authority_spend,delegated)
     spends = [authority_spend]; identities = list(tips)
+    native_signatures = []
     for challenge in challenges:
         tip = tips[challenge.slot]; identity = tip.identity
-        signature = normalize_eip712_member_signature(signature=signatures[challenge.slot],
-            digest=challenge.digest,compressed_pubkey=challenge.public_key)
-        member = Program.to([challenge.coin_id,challenge.digest,signature])
-        solution = build_identity_operational_solution(identity=identity,current_authority_inner_puzzle=administrator.inner,
-            current_identity_coin_id=challenge.coin_id,daily_member_solution=member,authority_delegated_puzzle=delegated)
-        spend = make_spend(tip.coin,puzzle_for_singleton(identity.launcher_id,identity.custody_reveal),
-            solution_for_singleton(lineage_proof_for_coinsol(tip.parent),tip.coin.amount,solution))
+        if challenge.signer_type == 'chia_bls':
+            sig = G2Element.from_bytes(signatures[challenge.slot])
+            if sig == G2Element() or not AugSchemeMPL.verify(G1Element.from_bytes(challenge.public_key),challenge.signing_message,sig):
+                raise ValueError('native administrator signature does not match the exact identity spend')
+            native_signatures.append(sig)
+            member = Program.to([])
+        else:
+            signature = normalize_eip712_member_signature(signature=signatures[challenge.slot],
+                digest=challenge.digest,compressed_pubkey=challenge.public_key)
+            member = Program.to([challenge.coin_id,challenge.digest,signature])
+        spend = prepared._identity_spend(challenge.slot,member)
         coin = Coin(tip.coin.name(),identity.full_puzzle_hash,tip.coin.amount)
         identities[challenge.slot] = AdministratorIdentityTip(identity,coin,spend).validate(administrator.launcher_id)
         spends.append(spend)
-    return SignedAdministratorAction(tuple(spends),successor,tuple(identities))
+    return SignedAdministratorAction(tuple(spends),successor,tuple(identities),AugSchemeMPL.aggregate(native_signatures))
 
 
 def scoped_pause(registry: Registry, tip: SingletonTip, prepared: PreparedAdministratorAction,
@@ -226,4 +264,4 @@ def scoped_pause(registry: Registry, tip: SingletonTip, prepared: PreparedAdmini
     spend = tip.spend(inner_solution('PAUSE',tip.coin,[prepared.administrator.inner.get_tree_hash(),prepared.subject[1]]))
     identity_outputs = tuple(t.coin for t in consent.identities if t.coin.name() not in {p.coin.name() for p in prepared.identities})
     return NativeOperation(registry.generation,'PAUSE_NEW_OPERATIONS',consent.spends+(spend,),
-        (consent.administrator,tip.advanced(spend,updated.inner())),identity_outputs),updated,consent
+        (consent.administrator,tip.advanced(spend,updated.inner())),identity_outputs,consent.aggregated_signature),updated,consent
