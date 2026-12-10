@@ -33,7 +33,8 @@ async def prepare_sale_world(generation):
     initial_governance=generation['gov']
     c=generation;cl=c['client'];sim=c['sim'];acs=Program.to(1);pool=c['pool'];asset=pool.cash_asset
     async def include(bundle):
-        assert await cl.push_tx(bundle)==(Status.SUCCESS,None)
+        result=await cl.push_tx(bundle)
+        assert result==(Status.SUCCESS,None),result
         await sim.farm_block()
     async def unspent(coin):
         found=await cl.get_coin_record_by_name(coin.name())
