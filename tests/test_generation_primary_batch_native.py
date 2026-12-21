@@ -122,7 +122,7 @@ async def prepare(c, native, deeds=1, wanted_offset=0, additional_payment=0):
     driver = chia_cat_driver(sols); orders = []
     for i, (coin, amount, wanted) in enumerate(zip(coins, amounts, (300300, 600600) if deeds==1 else (900900*deeds-wanted_offset,))):
         wallet = wallets[i]
-        dest = wallet.get_tree_hash() if additional_payment else b32(160+i)
+        dest = c.get('sols_buyer_destination', wallet.get_tree_hash() if additional_payment else b32(160+i))
         requested = Offer.notarize_payments({sols: [CreateCoin(dest, uint64(wanted))]}, [coin])
         drivers = {sols: driver} | ({asset: chia_cat_driver(asset)} if asset else {})
         conditions = [[51, OFFER_MOD_HASH, amount],

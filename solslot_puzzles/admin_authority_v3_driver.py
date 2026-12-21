@@ -44,7 +44,6 @@ from solslot_puzzles.admin_authority_v2_driver import (
     singleton_full_puzzle_hash,
 )
 from solslot_puzzles.eip712_helpers import (
-    compute_eip712_member_v2_leaf_hash,
     eip712_prefix_and_domain_separator,
     genesis_challenge_for_network,
     make_eip712_member_v2_puzzle,
@@ -716,6 +715,20 @@ def make_inner_puzzle(
     )
 
 
+def daily_member_for_key(network: str, key: bytes) -> Program:
+    """Select the canonical custody member from the enrolled public key."""
+    genesis = genesis_challenge_for_network(network)
+    if len(key) == 48:
+        public = G1Element.from_bytes(key)
+        if public == G1Element() or bytes(public) != key:
+            raise ValueError("invalid native administrator key")
+        return Program.from_bytes(puzzle_mods.BLS_MEMBER).curry(key)
+    if len(key) != 33 or key[0] not in (2, 3):
+        raise ValueError("daily key must be compressed secp256k1 or native Chia BLS")
+    return make_eip712_member_v2_puzzle(secp256k1_pubkey=key,
+        prefix_and_domain_separator=eip712_prefix_and_domain_separator(genesis))
+
+
 def build_genesis_admin_authority_v3(
     *,
     parent_coin_id: bytes32,
@@ -727,12 +740,14 @@ def build_genesis_admin_authority_v3(
 ) -> GenesisAdminAuthorityV3:
     daily_keys = tuple(bytes(value) for value in daily_compressed_pubkeys)
     recovery_keys = tuple(bytes(value) for value in recovery_bls_pubkeys)
-    if len(daily_keys) != 3 or any(len(value) != 33 for value in daily_keys):
+    if len(daily_keys) != 3 or any(len(value) not in (33, 48) for value in daily_keys):
         raise ValueError("Authority V3 requires three compressed daily keys")
     if len(set(daily_keys)) != 3:
         raise ValueError("daily keys must be distinct")
     if len(recovery_keys) != 3 or any(len(value) != 48 for value in recovery_keys):
         raise ValueError("Authority V3 requires three recovery BLS public keys")
+    if set(daily_keys).intersection(recovery_keys):
+        raise ValueError("daily and recovery keys must be independent")
     if len(set(recovery_keys)) != 3:
         raise ValueError("recovery BLS public keys must be distinct")
 
@@ -833,18 +848,12 @@ def build_admin_identity_vault(
         raise ValueError("identity and authority launcher IDs must be nonzero")
     daily_key = bytes(daily_compressed_pubkey)
     recovery_key = bytes(recovery_bls_pubkey)
-    if len(daily_key) != 33:
-        raise ValueError("daily key must be compressed secp256k1")
-    if len(recovery_key) != 48:
+    if daily_key == recovery_key:
+        raise ValueError("daily and recovery keys must be independent")
+    if len(recovery_key) != 48 or G1Element.from_bytes(recovery_key) == G1Element():
         raise ValueError("recovery key must be a BLS public key")
 
-    prefix = eip712_prefix_and_domain_separator(
-        genesis_challenge_for_network(network)
-    )
-    daily_member = make_eip712_member_v2_puzzle(
-        secp256k1_pubkey=daily_key,
-        prefix_and_domain_separator=prefix,
-    )
+    daily_member = daily_member_for_key(network, daily_key)
     (
         policy,
         daily_hash,
@@ -858,12 +867,6 @@ def build_admin_identity_vault(
         recovery_bls_pubkey=recovery_key,
         authority_launcher_id=authority_launcher_id,
     )
-    expected_daily_hash = compute_eip712_member_v2_leaf_hash(
-        secp256k1_pubkey=daily_key,
-        prefix_and_domain_separator=prefix,
-    )
-    if daily_hash != expected_daily_hash:
-        raise ValueError("daily EIP-712 member hash does not match")
     custody_root = _branch(nonce=slot, puzzle=policy)
     custody_reveal = custody_root.puzzle_reveal()
     custody_hash = bytes32(custody_reveal.get_tree_hash())
@@ -1273,8 +1276,8 @@ def build_identity_vault_transition(
         )
     if identity.slot not in range(3):
         raise ValueError("identity slot must be 0, 1, or 2")
-    if len(replacement_daily_compressed_pubkey) != 33:
-        raise ValueError("replacement daily key must be compressed secp256k1")
+    if identity.network != network:
+        raise ValueError("replacement network must match the enrolled identity")
     if intent_hash == ZERO_32 or current_identity_coin_id == ZERO_32:
         raise ValueError("identity transition ids must be nonzero")
 
@@ -1326,13 +1329,11 @@ def build_identity_vault_transition(
                 "routine rotation cannot also change the recovery key"
             )
 
-    prefix = eip712_prefix_and_domain_separator(
-        genesis_challenge_for_network(network)
-    )
-    replacement_daily_member = make_eip712_member_v2_puzzle(
-        secp256k1_pubkey=replacement_daily_key,
-        prefix_and_domain_separator=prefix,
-    )
+    if (replacement_daily_key in (identity.recovery_bls_pubkey, recovery_pubkey)
+            or identity.daily_compressed_pubkey == recovery_pubkey
+            or G1Element.from_bytes(recovery_pubkey) == G1Element()):
+        raise ValueError("daily and recovery keys must be independent valid keys")
+    replacement_daily_member = daily_member_for_key(network, replacement_daily_key)
     (
         final_policy,
         replacement_member_hash,
