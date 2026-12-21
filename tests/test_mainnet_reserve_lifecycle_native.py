@@ -266,6 +266,7 @@ async def issue_treasury(c, amount):
 @pytest.mark.parametrize('mainnet_generation', ['batch-mainnet-resale'], indirect=True)
 async def test_mainnet_funded_reserve_collection_pays_exact_custodies_under_full_pause(mainnet_generation):
     c = mainnet_generation
+    initial = c["gov"]
     source = await issue_treasury(c, 75000000)
     settlement, native, _, _, _, _ = await prepare(c, True)
     assert await c['client'].push_tx(native) == (Status.SUCCESS, None)
@@ -300,6 +301,17 @@ async def test_mainnet_funded_reserve_collection_pays_exact_custodies_under_full
         inventory=[settlement.receipt.record.as_program_value()], governance=c['gov'],
         treasury_coin=source.coin, funding_coin=leaf, funding_lineage=funding.funded.leaf_lineage_proof,
         plan=plan, allocation=allocation)
+    from solslot_puzzles.generation_reserve_funding_reader import (
+        ConfirmedOwnerFunding, ConfirmedReserveFunding, prepare_next_reserve_retirement,
+    )
+    args = dict(chain=c['client'], initial=initial, governance=c['gov'], governance_tip=tip(c['gov_coin']),
+                pool=c['pool'], pool_tip=tip(c['pool_coin']), inventory=[settlement.receipt.record])
+    assert await prepare_next_reserve_retirement(**args, collection_id=b32(231)) is None
+    recovered = await prepare_next_reserve_retirement(**args, collection_id=edition.collection)
+    assert recovered.bundle == claim.bundle
+    facts = (args['governance_tip'].coin.name(), 1, plan, allocation, source, leaf)
+    assert ConfirmedOwnerFunding(*facts).protected_amount == 3000000
+    assert ConfirmedReserveFunding(*facts).protected_amount == 2970000
     assert claim.amounts == (2970000, 9000, 21000)
     assert c['registry'].pause_mask == 31
     assert c['registry_coin'].coin not in [spend.coin for spend in claim.bundle.coin_spends]
@@ -307,6 +319,8 @@ async def test_mainnet_funded_reserve_collection_pays_exact_custodies_under_full
     assert (await c['client'].push_tx(missing_leaf))[0] != Status.SUCCESS
     assert await c['client'].push_tx(claim.bundle) == (Status.SUCCESS, None)
     await c['sim'].farm_block()
+    with pytest.raises(ValueError, match='pool has changed'):
+        await prepare_next_reserve_retirement(**args, collection_id=edition.collection)
     assert not await unspent(c, deed.coin) and not await unspent(c, leaf)
     assert await unspent(c, claim.next_pool.coin)
     from chia.wallet.util.curry_and_treehash import curry_and_treehash, calculate_hash_of_quoted_mod_hash, shatree_atom
