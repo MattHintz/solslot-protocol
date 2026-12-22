@@ -54,10 +54,16 @@ def inspect_buyer_offer(offer: Offer, *, generation: bytes32, sols_asset: bytes3
     if create_asset_id(sols_driver)!=sols_asset:
         raise ValueError('Sols driver must identify the actual current-generation asset')
     offered=source.get_offered_amounts();requested=source.get_requested_amounts()
+    expected={sols_asset,*(() if payment_asset is None else (payment_asset,))}
+    extra=set(source.driver_dict)-expected
+    if extra and payment_asset is not None and len(extra)==1:
+        from .cni_cat_order import review_cat_controller
+        review_cat_controller(source, generation, sols_asset, payment_asset, next(iter(extra)), destination_inner_hash)
+        expected.update(extra)
     if (set(offered)!={payment_asset} or set(requested)!={sols_asset}
             or not 0<offered[payment_asset]<2**64 or not 0<requested[sols_asset]<2**64
             or source.driver_dict.get(sols_asset)!=sols_driver
-            or set(source.driver_dict)!={sols_asset,*(() if payment_asset is None else (payment_asset,))}):
+            or set(source.driver_dict)!=expected):
         raise ValueError('buyer offer must give exactly one approved asset and request only current-generation Sols')
     payments=source.requested_payments[sols_asset]
     if (len(payments)!=1 or payments[0].puzzle_hash!=destination_inner_hash
