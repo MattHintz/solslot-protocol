@@ -1,6 +1,9 @@
 """The API resolves actual native history and the original signed offers."""
 from types import SimpleNamespace
 import pytest
+import pytest_asyncio
+import yaml
+from chia.util.config import initial_config_file
 from chia.types.blockchain_format.program import Program
 from chia.wallet.puzzle_drivers import PuzzleInfo
 from chia.consensus.default_constants import DEFAULT_CONSTANTS
@@ -11,9 +14,21 @@ from solslot_puzzles.generation_sgt import GenesisIssuancePlan
 from solslot_puzzles.payment_artifacts_v2 import oracle_round_to_json
 from solslot_api.generation_chain_evidence import GenerationChainAnchor
 from solslot_api.generation_sols_batch_execution import PrimaryBatchClaim,BatchBuyer,resolve_batch,delivery_messages
-from tests.test_generation_governance_native import generation
+from tests.test_generation_governance_native import simulated_generation
 from tests.test_generation_primary_batch_native import prepare
 from tests.test_generation_registry_native import b32
+
+
+@pytest_asyncio.fixture
+async def generation(request):
+    # The provider, price and API all use Testnet11. Configure only this
+    # simulation with its matching domain, independent of the API under test.
+    defaults = yaml.safe_load(initial_config_file("config.yaml"))
+    network = defaults["network_overrides"]["constants"]["testnet11"]
+    domain = bytes32.from_hexstr(network["AGG_SIG_ME_ADDITIONAL_DATA"])
+    constants = DEFAULT_CONSTANTS.replace(AGG_SIG_ME_ADDITIONAL_DATA=domain)
+    async with simulated_generation(request, constants=constants) as context:
+        yield context
 
 
 class NativeProvider:
@@ -33,6 +48,7 @@ class NativeProvider:
 @pytest.mark.parametrize('additional_payment', [0, 10000], ids=['exact-price', 'return-change'])
 async def test_independent_api_reconstruction_matches_native_two_deed_batch(generation,tmp_path,monkeypatch,additional_payment):
     c=generation;sgt=c['bindings']
+    domain=c['sim'].defaults.AGG_SIG_ME_ADDITIONAL_DATA
     issuance=GenesisIssuancePlan(c['issue'].eve_coin.parent_coin_info,sgt.generation,sgt.ledger_launcher_id,
         sgt.governance_launcher_id,sgt.reserve_owner,tuple(v.get_tree_hash() for v in c['owners']),b32(88))
     anchor=GenerationChainAnchor(issuance,c['registry'],c['gov'],(c['parameters'],c['mint'],c['pool']))
@@ -49,10 +65,10 @@ async def test_independent_api_reconstruction_matches_native_two_deed_batch(gene
         poolCoinId=h(kwargs['pool_tip'].coin.name()),statutesCoinId=h(kwargs['statutes_tip'].coin.name()))
     settings=SimpleNamespace(network='testnet11',deployment_generation_id=h(sgt.generation),generation_chain_anchor_hash=h(b32(77)))
     resolved,evidence=await resolve_batch(claim,settings=settings,anchor=anchor,provider=NativeProvider(c),
-        clock=lambda:int(c['sim'].timestamp),signature_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
+        clock=lambda:int(c['sim'].timestamp),signature_data=domain)
     assert resolved.bundle==settlement.bundle
     assert resolved.buyer_change == (additional_payment,)
-    messages=delivery_messages(resolved,additional_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
+    messages=delivery_messages(resolved,additional_data=domain)
     assert len(messages[0])==len(messages[1])==2 and messages[2]==[]
     assert resolved.backing_coins==settlement.backing_coins
     assert resolved.batch.commitment==settlement.batch.commitment
@@ -63,7 +79,7 @@ async def test_independent_api_reconstruction_matches_native_two_deed_batch(gene
     from solslot_api.generation_sols_batches import GenerationSolsOrderBook
     from solslot_api.generation_operations import GenerationOperationJournal
     book=GenerationSolsOrderBook(tmp_path/'orders.db',h(sgt.generation),kwargs['pool'].permanent.permanent_rules.sols_tail_hash,
-        signature_data=DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA)
+        signature_data=domain)
     for order in resolved.batch.orders:
         book.place(order.offer(),payment_asset=order.payment_asset,destination=order.destination_inner_hash,now=int(c['sim'].timestamp))
     journal=GenerationOperationJournal(tmp_path/'operations.db',h(sgt.generation))

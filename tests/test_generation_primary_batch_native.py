@@ -38,12 +38,12 @@ from tests.test_generation_sols_genesis_native import prepare_signed_sols_seed
 from tests.test_generation_registry_native import b32
 
 
-def sign_bundle(bundle, keys):
+def sign_bundle(bundle, keys, *, constants=DEFAULT_CONSTANTS):
     indexed = {bytes(k.get_g1()): k for k in keys}
     signatures = []
     for spend in bundle.coin_spends:
         cd = conditions_dict_for_solution(spend.puzzle_reveal, spend.solution, 11_000_000_000)
-        for public, message in pkm_pairs_for_conditions_dict(cd, spend.coin, DEFAULT_CONSTANTS.AGG_SIG_ME_ADDITIONAL_DATA):
+        for public, message in pkm_pairs_for_conditions_dict(cd, spend.coin, constants.AGG_SIG_ME_ADDITIONAL_DATA):
             signatures.append(AugSchemeMPL.sign(indexed[bytes(public)], message))
     return SpendBundle(bundle.coin_spends, AugSchemeMPL.aggregate(signatures))
 
@@ -131,7 +131,7 @@ async def prepare(c, native, deeds=1, wanted_offset=0, additional_payment=0):
             bundle = unsigned_spend_bundle_for_spendable_cats(CAT_MOD, [SpendableCAT(coin, asset, wallet,
                 solution_for_conditions(conditions), lineage_proof=lineages[i])])
         else: bundle = SpendBundle([make_spend(coin, wallet, solution_for_conditions(conditions))], G2Element())
-        signed = sign_bundle(bundle, [signers[i]])
+        signed = sign_bundle(bundle, [signers[i]], constants=c['sim'].defaults)
         offer = Offer(requested, WalletSpendBundle(signed.coin_spends, signed.aggregated_signature), drivers)
         orders.append(inspect_buyer_offer(offer, generation=pool.generation, sols_asset=sols, sols_driver=driver,
             payment_asset=asset, destination_inner_hash=dest, approved_payment_assets=frozenset([asset] if asset else [])))
@@ -157,7 +157,8 @@ async def prepare(c, native, deeds=1, wanted_offset=0, additional_payment=0):
     backing = sum(r.deed_to_sols_quote.fresh_sols_mojos_minted for r in settlement.receipts)
     fund = make_spend(origin, acs, Program.to([[51, acs.get_tree_hash(), int(origin.amount) - backing]]))
     validator_keys = [AugSchemeMPL.key_gen(bytes([n]) * 32) for n in (71, 72, 73)]
-    final = sign_bundle(SpendBundle([*settlement.bundle.coin_spends, fund], G2Element()), [*signers, *validator_keys,*price_keys])
+    final = sign_bundle(SpendBundle([*settlement.bundle.coin_spends, fund], G2Element()), [*signers, *validator_keys,*price_keys],
+                        constants=c['sim'].defaults)
     return settlement, final, kwargs, coins, key, synthetic
 
 

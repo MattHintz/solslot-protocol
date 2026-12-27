@@ -4,6 +4,7 @@ Synthetic admin authority and owner keys isolate the new consensus kernels.
 This suite does not replace the existing three-admin recovery/signature suite
 or the mandatory live Testnet11 rehearsal with actual waiting periods.
 """
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from copy import copy
 
@@ -37,7 +38,13 @@ from tests.test_generation_registry_native import Singleton, b32, authorize
 
 @pytest_asyncio.fixture
 async def generation(request):
-    async with SpendSim.managed(None, defaults=DEFAULT_CONSTANTS) as sim:
+    async with simulated_generation(request) as context:
+        yield context
+
+
+@asynccontextmanager
+async def simulated_generation(request, *, constants=DEFAULT_CONSTANTS):
+    async with SpendSim.managed(None, defaults=constants) as sim:
         client = SimClient(sim)
         acs = Program.to(1)
         for _ in range(18 if getattr(request,'param',False) in ('mint','batch','batch-revenue') else 6 if getattr(request,'param',False)=='rewards' else 4): await sim.farm_block(acs.get_tree_hash())
